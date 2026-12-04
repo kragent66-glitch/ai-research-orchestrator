@@ -1,5 +1,7 @@
 # AI Research Orchestrator
 
+[![Tests](https://github.com/mahsagoli91/ai-research-orchestrator/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/mahsagoli91/ai-research-orchestrator/actions/workflows/tests.yml)
+
 **Local-first coordination for research across humans and AI coding agents.**
 
 Research projects span many sessions, tools and reviewers. When a session ends or reaches a usage limit, the next agent needs the exact task specification, current state and remaining work—not a vague chat summary. This toolkit provides a durable, versioned record of that workflow, independent of any model provider.
@@ -8,7 +10,14 @@ Version 0.1.0 is an alpha release. It includes a Python CLI, a transactional SQL
 
 ## Install
 
-Python 3.10+; no third-party runtime dependencies. From a downloaded or cloned copy of this source repository:
+Python 3.10+; no third-party runtime dependencies. Clone the public repository (requires Git):
+
+```sh
+git clone https://github.com/mahsagoli91/ai-research-orchestrator.git
+cd ai-research-orchestrator
+```
+
+From this directory, or a downloaded copy of the source:
 
 ```sh
 python -m venv .venv
@@ -119,6 +128,9 @@ Editing an evidence file invalidates matching review fingerprints. Evidence audi
 - [Privacy and publication checklist](docs/privacy.md)
 - [Agent protocol](AGENTS.md) and [templates](templates/)
 - [Contribution guidelines](CONTRIBUTING.md), [roadmap](ROADMAP.md), [changelog](CHANGELOG.md)
+- [Security reporting](SECURITY.md) and [pilot feedback guide](docs/pilot-feedback.md)
+
+Trying the tool on a real workflow? Share reproducible, sanitized feedback through the [issue tracker](https://github.com/mahsagoli91/ai-research-orchestrator/issues). Do not post your actual research prompts, evidence or private repository information.
 
 ```sh
 python -m pip install -e .
