@@ -1,6 +1,4 @@
 """Mock-only synchronization tests. No tokens or network required."""
-import contextlib
-import io
 import json
 import tempfile
 import unittest
@@ -28,7 +26,7 @@ class FakeGitHub:
 
     def request(self, method, path, payload=None):
         if method == "GET" and path == "/repos/" + REPO:
-            return {"full_name": REPO, "private": not self.public}
+            return {"full_name": REPO, "private": not self.public, "id": 42}
         if method == "GET":
             return dict(self.rows[0])
         self.writes.append((method, path, payload))
@@ -116,6 +114,12 @@ class SyncTest(unittest.TestCase):
     def test_manual_edit_conflict(self):
         self.run_apply()
         self.gh.rows[0]["body"] += "\nUser note"
+        with self.assertRaisesRegex(ResearchError, "edited"):
+            plan(self.store, self.c, self.gh)
+
+    def test_removed_marker_detected_by_title(self):
+        self.run_apply()
+        self.gh.rows[0]["body"] = "Human edit"
         with self.assertRaisesRegex(ResearchError, "edited"):
             plan(self.store, self.c, self.gh)
 
@@ -234,8 +238,9 @@ class TransportTest(unittest.TestCase):
         node = {"items": {"nodes": [{"id": "PI_1", "isArchived": False, "content": {"id": "I_1"},
                                      "fieldValueByName": {"optionId": "O_ready"}}],
                           "pageInfo": {"hasNextPage": False, "endCursor": None}}}
-        with patch.object(gh, "graphql", return_value={"node": node}):
+        with patch.object(gh, "graphql", return_value={"node": node}) as gql:
             self.assertEqual(gh.items(p), [{"id": "PI_1", "issue": "I_1", "archived": False, "option": "O_ready"}])
+            self.assertIn("archivedStates:[ARCHIVED,NOT_ARCHIVED]", gql.call_args.args[0])
 
 
 if __name__ == "__main__":

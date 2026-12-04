@@ -118,7 +118,8 @@ class GitHub:
         query = """query($id:ID!,$after:String) {
           node(id:$id) { __typename ... on ProjectV2 { id public
             fields(first:100,after:$after) { nodes {
-              ... on ProjectV2SingleSelectField { id name options { id name } }
+              ... on ProjectV2FieldCommon { id name }
+              ... on ProjectV2SingleSelectField { options { id name } }
             } pageInfo { hasNextPage endCursor } }
           } } }"""
         matches = []
@@ -138,7 +139,8 @@ class GitHub:
             after = info["endCursor"]
         else:
             raise ResearchError("Project field pagination safety limit reached")
-        need(len(matches) == 1, "Expected exactly one matching single-select project field")
+        need(len(matches) == 1 and isinstance(matches[0].get("options"), list),
+             "Expected exactly one matching single-select project field")
         field = matches[0]
         options = {}
         for state, name in p["options"].items():
@@ -149,7 +151,7 @@ class GitHub:
 
     def items(self, p):
         query = """query($id:ID!,$field:String!,$after:String) {
-          node(id:$id) { ... on ProjectV2 { items(first:100,after:$after) {
+          node(id:$id) { ... on ProjectV2 { items(first:100,after:$after,archivedStates:[ARCHIVED,NOT_ARCHIVED]) {
             nodes { id isArchived content { ... on Issue { id } }
               fieldValueByName(name:$field) { ... on ProjectV2ItemFieldSingleSelectValue { optionId } }
             } pageInfo { hasNextPage endCursor } } } } }"""
@@ -199,7 +201,7 @@ def body(alias, state):
 
 
 def find_issue(rows, alias):
-    matches = [r for r in rows if marker(alias) in (r.get("body") or "")]
+    matches = [r for r in rows if r.get("title") == title(alias) or marker(alias) in (r.get("body") or "")]
     need(len(matches) <= 1, "Duplicate managed issue marker; resolve manually")
     return matches[0] if matches else None
 
@@ -220,7 +222,8 @@ def plan(store, c, gh):
     need(all(states[t] in STATES for t in c["tasks"]), "Unsupported local task status")
     repo = c["repository"]
     meta = gh.request("GET", f"/repos/{repo}")
-    need(meta.get("full_name", "").casefold() == repo.casefold() and type(meta.get("private")) is bool,
+    need(meta.get("full_name", "").casefold() == repo.casefold() and type(meta.get("private")) is bool
+         and type(meta.get("id")) is int and meta["id"] > 0,
          "Repository identity or visibility could not be verified")
     need(c["allow_public"] or meta["private"], "Public repository requires allow_public=true")
     rows = gh.issues(repo)
@@ -249,7 +252,8 @@ def plan(store, c, gh):
                     entry["project_action"] = "none" if item["option"] == project["options"][state] else "set"
         entries.append(entry)
     # Include all selected configuration in the approval digest, but not in the displayed plan.
-    result = {"repository": repo, "public": not meta["private"], "project": project, "entries": entries}
+    result = {"repository": repo, "repository_id": meta["id"], "public": not meta["private"],
+              "project": project, "entries": entries}
     result["approval"] = digest({"plan": result, "configuration": c})
     return result
 
@@ -272,15 +276,18 @@ def apply(store, c, gh, approval):
             current = gh.request("POST", f"/repos/{repo}/issues", {"title": title(alias), "body": body(alias, state)})
             need(type(current.get("number")) is int and isinstance(current.get("node_id"), str),
                  "Unexpected issue creation result; generate a fresh plan")
-        elif e["issue_action"] == "update":
+        else:
             latest = gh.request("GET", f"/repos/{repo}/issues/{current['number']}")
             need(latest.get("state") == "open" and latest.get("title") == title(alias)
                  and all(latest.get(k) == v for k, v in current.items()),
                  "Issue changed during apply; generate a fresh plan")
-            gh.request("PATCH", f"/repos/{repo}/issues/{current['number']}", {"body": body(alias, state)})
+            if e["issue_action"] == "update":
+                gh.request("PATCH", f"/repos/{repo}/issues/{current['number']}", {"body": body(alias, state)})
         if project:
+            need(gh.project(c["project"], c["allow_public"]) == project,
+                 "Project configuration changed during apply; generate a fresh plan")
             item = find_item(gh.items(c["project"]), current["node_id"])
-            if e["item"] is not None:
+            if e["issue_action"] != "create":
                 need(item == e["item"], "Project item changed during apply; generate a fresh plan")
             if item is None:
                 item_id = gh.add_item(project["id"], current["node_id"])
@@ -298,6 +305,9 @@ def apply(store, c, gh, approval):
 def run(store, args):
     c = config(args.config)
     gh = GitHub()
-    if args.action == "plan":
-        return plan(store, c, gh)
-    return apply(store, c, gh, args.approve)
+    try:
+        if args.action == "plan":
+            return plan(store, c, gh)
+        return apply(store, c, gh, args.approve)
+    except (KeyError, TypeError, AttributeError, IndexError):
+        raise ResearchError("Unexpected API or state response; inspect destination and generate a fresh plan") from None
