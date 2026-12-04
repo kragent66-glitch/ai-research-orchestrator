@@ -9,6 +9,7 @@ import re
 import urllib.error
 import urllib.request
 
+from .github_state import associations, save_association, sync_writer
 from .store import ResearchError, read_json, task_id
 
 STATES = ("draft", "ready", "running", "waiting", "review", "approved")
@@ -221,6 +222,41 @@ def find_issue(rows, alias):
     return matches[0] if matches else None
 
 
+def issue_pair(row):
+    number, node_id = row.get("number"), row.get("node_id")
+    need("pull_request" not in row and type(number) is int and number > 0
+         and isinstance(node_id, str) and node_id.strip(), "Invalid issue identity")
+    return number, node_id
+
+
+def issue_by_identity(rows, number, node_id):
+    hits = [r for r in rows if r.get("number") == number or r.get("node_id") == node_id]
+    need(len(hits) == 1 and issue_pair(hits[0]) == (number, node_id),
+         f"Issue #{number} is missing or its identity disagrees; inspect the destination")
+    return hits[0]
+
+
+def resolve_issue(rows, alias, records):
+    marked = find_issue(rows, alias)
+    record = records.get(alias)
+    if record and record["phase"] == "bound":
+        pair = record["number"], record["node_id"]
+        bound = issue_by_identity(rows, *pair)
+        need(marked is None or issue_pair(marked) == pair,
+             "Managed issue identifiers disagree with the stored association")
+        return bound
+    if marked:
+        pair = issue_pair(marked)
+        issue_by_identity(rows, *pair)
+        check_owner(records, alias, *pair)
+    return marked
+
+
+def check_owner(records, alias, number, node_id):
+    need(all(key == alias or (r["number"] != number and r["node_id"] != node_id)
+             for key, r in records.items()), "Issue is associated with a different alias")
+
+
 def find_item(items, issue):
     matches = [r for r in items if r["issue"] == issue]
     need(len(matches) <= 1, "Duplicate project item; resolve manually")
@@ -249,21 +285,23 @@ def plan(store, c, gh):
     need(all(states[t] in STATES for t in c["tasks"]), "Unsupported local task status")
     repo = c["repository"]
     identity = repo_identity(gh, c)
+    records = associations(store, identity["repository_id"])
     rows = gh.issues(repo)
     project = gh.project(c["project"], c["allow_public"]) if "project" in c else None
     items = gh.items(c["project"]) if project else []
     entries = []
     for tid, alias in sorted(c["tasks"].items(), key=lambda x: x[1]):
         state = states[tid]
-        current = find_issue(rows, alias)
+        current = resolve_issue(rows, alias, records)
+        record = records.get(alias) or {}
+        phase = record.get("phase", "unknown")
         entry = {"alias": alias, "status": state, "issue": None, "item": None,
-                 "issue_action": "create", "project_action": "add_and_set" if project else "none"}
+                 "association": phase, "attempt": record.get("attempt"),
+                 "issue_action": "create" if phase == "ready" else "reconcile", "project_action": "add_and_set" if project else "none"}
         if current:
             need(current.get("state") == "open", "Managed issue is closed; resolve manually")
             need(current.get("title") == title(alias) and current.get("body") in [body(alias, s) for s in STATES],
-                 "Managed issue was edited; resolve manually (no overwrite)")
-            need(type(current.get("number")) is int and isinstance(current.get("node_id"), str),
-                 "Invalid managed issue identity")
+                 f"Managed issue #{current['number']} was edited; inspect and restore its managed fields")
             entry["issue"] = {k: current[k] for k in ("number", "node_id", "body", "updated_at")}
             entry["issue_action"] = "none" if current["body"] == body(alias, state) else "update"
             if project:
@@ -273,6 +311,10 @@ def plan(store, c, gh):
                     need(item["option"] is None or item["option"] in project["options"].values(),
                          "Unmapped project status; resolve manually")
                     entry["project_action"] = "none" if item["option"] == project["options"][state] else "set"
+        elif entry["issue_action"] == "reconcile":
+            entry["project_action"] = "none"
+        if current and phase != "bound":
+            entry["association_action"] = "adopt"
         entries.append(entry)
     # Include all selected configuration in the approval digest, but not in the displayed plan.
     result = {"repository": repo, **identity, "project": project, "entries": entries}
@@ -283,10 +325,18 @@ def plan(store, c, gh):
 def apply(store, c, gh, approval, config_path=None):
     need(isinstance(approval, str) and re.fullmatch(r"[0-9a-f]{64}", approval),
          "Provide the exact approval digest from a dry run")
+    with sync_writer(store):
+        return _apply_locked(store, c, gh, approval, config_path)
+
+
+def _apply_locked(store, c, gh, approval, config_path):
     fresh = plan(store, c, gh)
     need(fresh["approval"] == approval, "Plan changed; inspect a new dry run before applying")
     # Fail closed on any known conflict before the first mutation. Remote operations
     # are not transactional; never retry a failed write automatically.
+    need(all(e["issue_action"] != "reconcile" for e in fresh["entries"]),
+         "Unresolved issue identity; inspect the destination and run github reconcile")
+    repo_id = fresh["repository_id"]
     repo, project = fresh["repository"], fresh["project"]
     completed = []
     local_ids = {alias: tid for tid, alias in c["tasks"].items()}
@@ -308,22 +358,30 @@ def apply(store, c, gh, approval, config_path=None):
         if e["issue_action"] == "create":
             # Recheck just before creating; GitHub has no conditional create API.
             need(find_issue(gh.issues(repo), alias) is None, "Issue appeared during apply; generate a fresh plan")
+            save_association(store, repo_id, alias, "pending", attempt=e["attempt"])
             current = gh.request("POST", f"/repos/{repo}/issues", {"title": title(alias), "body": body(alias, state)})
-            need(type(current.get("number")) is int and current["number"] > 0 and current.get("node_id")
-                 and isinstance(current["node_id"], str) and current.get("state") == "open"
+            number, node_id = issue_pair(current)
+            need(current.get("state") == "open"
                  and current.get("title") == title(alias) and current.get("body") == body(alias, state),
                  "Unexpected issue creation result; generate a fresh plan")
+            need(repo_identity(gh, c) == expected_repo,
+                 "Repository identity changed after creation; inspect the pending attempt")
+            save_association(store, repo_id, alias, "bound", number=number, node_id=node_id)
         else:
-            match = find_issue(gh.issues(repo), alias)
-            need(match is not None and match.get("node_id") == current["node_id"],
+            inventory = gh.issues(repo)
+            issue_by_identity(inventory, *issue_pair(current))
+            match = find_issue(inventory, alias)
+            need(match is not None and issue_pair(match) == issue_pair(current),
                  "Issue inventory changed during apply; generate a fresh plan")
             latest = gh.request("GET", f"/repos/{repo}/issues/{current['number']}")
-            need(latest.get("state") == "open" and latest.get("title") == title(alias)
+            need(issue_pair(latest) == issue_pair(current) and latest.get("state") == "open" and latest.get("title") == title(alias)
                  and all(latest.get(k) == v for k, v in current.items()),
                  "Issue changed during apply; generate a fresh plan")
+            if e.get("association_action") == "adopt":
+                save_association(store, repo_id, alias, "bound", number=current["number"], node_id=current["node_id"])
             if e["issue_action"] == "update":
                 updated = gh.request("PATCH", f"/repos/{repo}/issues/{current['number']}", {"body": body(alias, state)})
-                need(updated.get("node_id") == current["node_id"] and updated.get("body") == body(alias, state)
+                need(issue_pair(updated) == issue_pair(current) and updated.get("body") == body(alias, state)
                      and updated.get("state") == "open" and updated.get("title") == title(alias),
                      "Unexpected issue update result; generate a fresh plan")
         if project:
@@ -353,12 +411,55 @@ def apply(store, c, gh, approval, config_path=None):
     return {"completed": completed, "notice": "Remote writes are not transactional. Generate a new plan to verify convergence."}
 
 
+def reconcile(store, c, gh, alias, repo_id, *, confirm_absent=False, number=None, node_id=None, attempt=None):
+    """Record the operator's local decision. Only read requests go to GitHub."""
+    need(alias in c["tasks"].values(), "Select a configured alias")
+    need(set(c["tasks"]) <= set(store.sync_states()), "Unknown configured local task")
+    with sync_writer(store):
+        identity = repo_identity(gh, c)
+        need(identity["repository_id"] == repo_id, "Repository ID differs from the inspected destination")
+        records = associations(store, repo_id)
+        record = records.get(alias) or {}
+        pending = record.get("phase") == "pending"
+        if confirm_absent or attempt is not None:
+            need(attempt == (record.get("attempt") if pending else None),
+                 "Supply the current pending attempt from a fresh preview")
+        rows = gh.issues(c["repository"])
+        found = resolve_issue(rows, alias, records)
+        if confirm_absent:
+            need(repo_identity(gh, c) == identity, "Repository changed during reconciliation")
+            need(number is None and node_id is None, "Choose either absence or an existing issue")
+            need(found is None, "An existing issue was found; inspect its identity")
+            if record.get("phase") != "ready":
+                save_association(store, repo_id, alias, "ready")
+            return {"alias": alias, "association": "ready"}
+        need(type(number) is int and number > 0 and isinstance(node_id, str) and node_id.strip(),
+             "Supply both the inspected issue number and node ID")
+        pair = number, node_id
+        issue_by_identity(rows, *pair)
+        need(found is None or issue_pair(found) == pair, "Issue conflicts with discovered or bound identity")
+        check_owner(records, alias, number, node_id)
+        remote = gh.request("GET", f"/repos/{c['repository']}/issues/{number}")
+        need(issue_pair(remote) == pair and remote.get("state") == "open", "Expected the inspected open issue")
+        labels = re.findall(r"<!-- aro-managed:([0-9a-f]{32}) -->", remote.get("body") or "")
+        named = re.fullmatch(r"Research task ([0-9a-f]{32})", remote["title"])
+        need(all(label == alias for label in labels) and (not named or named[1] == alias),
+             "Issue identifies a different alias")
+        need(repo_identity(gh, c) == identity, "Repository changed during reconciliation")
+        if record.get("phase") != "bound":
+            save_association(store, repo_id, alias, "bound", number=number, node_id=node_id)
+        return {"alias": alias, "association": "bound", "issue_number": number}
+
+
 def run(store, args):
     c = config(args.config)
     gh = GitHub()
     try:
         if args.action == "plan":
             return plan(store, c, gh)
+        if args.action == "reconcile":
+            return reconcile(store, c, gh, args.alias, args.repository_id, confirm_absent=args.confirm_absent,
+                             number=args.issue_number, node_id=args.node_id, attempt=args.attempt)
         return apply(store, c, gh, args.approve, args.config)
     except (KeyError, TypeError, AttributeError, IndexError):
         raise ResearchError("Unexpected API or state response; inspect destination and generate a fresh plan") from None

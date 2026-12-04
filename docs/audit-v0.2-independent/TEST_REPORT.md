@@ -11,6 +11,14 @@ Local host: macOS 27.2.1 (26B131), Darwin 27.2.0 arm64. Primary interpreter: CPy
 | Regression differential | Ran the candidate tests against a clean archive of 3fc9364 with its src on PYTHONPATH | unittest reported 15 failing assertions/subtests and 3 errors. One error is the old internal apply signature. This differential is separate from the 74-test baseline and from the finding count. |
 | Coverage | coverage.py 7.18.0, source packages, branch mode, unittest run | 734/866 statements (84.8%), 240/320 branch destinations (75%), combined 82%. Subprocesses and the separately executed demo did not contribute. |
 
+## Revision 2: A12 follow-up
+
+The starting head `72bbb05a1a84198704bab2c30794cc0fa6d2db24` passed 96/96. The full revised suite passed 113/113 with zero skips under CPython 3.12.2 and 3.10.22 on macOS arm64. Both source demos passed. Commands were `PYTHONPATH=src python -m unittest discover -s tests -v` and `PYTHONPATH=src python examples/demo.py` using each interpreter. The 96-test and coverage figures above describe the earlier audit.
+
+Seventeen new cases exercise the shipped reconciliation command, adoption, missing/stale/conflicting identities, number or node collisions, checked retry, local disk failure on both sides of POST, ambiguous acknowledgements, edits, a changed repository, and all-or-nothing conflict preflight. A real child process held the workspace lock and exited without cleanup. Both mutating entry points were excluded and a subsequent apply succeeded. Two independent synthetic workspaces then interleaved creates against one fake transport. Both writes succeeded, demonstrating the limit of local exclusion.
+
+A workspace created and populated with the original `72bbb05` CLI acquired a durable association using the new adapter and synthetic responses. The previous CLI could still read the task afterwards. The database retained user_version 1. Earlier adapter versions bypass the new writer protocol and must be retired as writers. For installed-package and artifact evidence see the [packaging report](PACKAGING_AND_RELEASE_REPORT.md).
+
 ## Reproduce
 
 Run the source commands at the respective Git commit. The suite uses synthetic temporary directories and fake transports.

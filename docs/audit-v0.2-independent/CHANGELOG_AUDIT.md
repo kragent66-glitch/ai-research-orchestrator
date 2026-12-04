@@ -12,3 +12,8 @@ Implementation commit `7d63402576d8fb68a4a54190935748154a9eb9c2` is based direct
 | README.md, docs/audit-v0.2-independent/ | Identify the development branch and examples distribution. Add scoped evidence, decision, outstanding gates and disposable test protocol. |
 
 The expanded suite adds 22 test methods. It also supplies representative title/body fields in the existing pagination fixture. Compare the [findings register](FINDINGS_REGISTER.md) with the [test report](TEST_REPORT.md) for the distinction between corrected behavior, control checks and documented limitations.
+
+
+## Revision 2 — durable issue association
+
+The follow-up to `72bbb05` adds `github_state.py` for workspace locking and one optional SQLite table. The adapter and CLI use three persisted phases: ready after an operator confirms absence, pending before sending a create, and bound after identity verification. A fresh preview exposes adoption of uniquely identified legacy issues. Existing schemas, config files and remote issue/project payloads remain compatible. Old approval digests must be regenerated. First-time or unidentifiable legacy aliases now require local reconciliation. The new regression fixtures use separate processes, independent workspaces and mocked HTTP failures.

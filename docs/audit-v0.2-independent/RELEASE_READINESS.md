@@ -6,10 +6,11 @@ This recommendation applies to the corrected audit candidate. PR #5 at 3fc9364 i
 
 | Gate | Evidence | Disposition |
 |---|---|---|
-| Local workflow and evidence integrity | 96 tests and demo on macOS/Python 3.10 and 3.12. Reviewed legacy schema-1 fixtures. | Local gate passed. Reviewers must still examine the changes to evidence identity, concurrency and approvals. |
+| Local workflow and evidence integrity | 113 tests and demo on macOS/Python 3.10 and 3.12. Reviewed legacy schema-1 fixtures. | Local gate passed. Reviewers must still examine the changes to evidence identity, concurrency and approvals. |
+| Issue association (A12) | Durable issue binding, pending intent and same-workspace exclusion passed synthetic crash and contention tests. A separate-workspace race produced two issues. | Corrected within one authoritative workspace. Require independent review of recovery and a disposable live exercise. |
 | Wheel and sdist | Isolated builds, strict metadata validation, installed-only tests, rebuilt wheel payload match and v0.1.0 public-index installation | Local packaging gate passed. Inspect the actual release artifact at the intended tag. |
 | API contract | Five REST operations checked, four GraphQL documents validated against published SDL | Static compatibility established. Real authorization, visibility, defaults and recovery need a disposable live run. |
-| CI | Original head had six successful jobs per run. Hosted macOS 3.10 was cancelled for capacity. | Obtain a complete matrix for the exact integrated commit. |
+| CI | All seven jobs passed on the predecessor `72bbb05` in both push and PR runs. See the current PR checks for revision 2. | Obtain a complete matrix for the exact integrated commit. |
 | Publishing | Patched action pin, checked upstream SHAs, linted workflows, local tag and artifact guard tests | Verify PyPI registration and protected environment settings. Successful OIDC publication remains unobserved. |
 | Privacy | Public baseline Git history and source snapshots screened. Opaque alias/status export preserves local research text in the tested requests. | Owner must accept activity metadata exposure, unauthenticated labels, local storage assumptions and single-writer operation. |
 | Independent approval | Audit changes are proposals. The author of the fixes has not signed off on behalf of the owner. | Independent review and explicit researcher/maintainer approval outstanding. |

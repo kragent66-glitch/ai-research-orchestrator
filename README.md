@@ -71,7 +71,7 @@ The task is now `approved`. This is a record of the supplied decisions, not auto
 | `approve` | Record researcher approval only after current passing reviews and no unresolved negative reviews |
 | `history` | Read prior prompts, handoffs, review decisions and state transitions |
 | `status`, `weekly-report` | Track active, waiting, overdue, review and stale tasks |
-| `github plan`, `github apply` | Preview and explicitly approve selected status export to GitHub Issues/Projects |
+| `github plan`, `github reconcile`, `github apply` | Inspect issue identities, resolve uncertain associations locally and approve selected status export |
 | `proof` | Access bundled ResearchProof claim/evidence audit and review recording |
 | `privacy-scan` | Flag likely secrets, local account details, private files and custom terms |
 
