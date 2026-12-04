@@ -7,7 +7,6 @@ import os
 import re
 import urllib.error
 import urllib.request
-from pathlib import Path
 
 from .store import ResearchError, read_json, task_id
 
@@ -76,7 +75,8 @@ class GitHub:
     """Fixed-host, bounded, non-retrying HTTPS transport. Never logs response bodies."""
     def __init__(self, token=None, opener=None):
         self.token = os.environ.get("GITHUB_TOKEN") if token is None else token
-        need(isinstance(self.token, str) and bool(self.token.strip()), "Set GITHUB_TOKEN in your environment")
+        need(isinstance(self.token, str) and bool(self.token) and self.token.isascii()
+             and all(33 <= ord(ch) <= 126 for ch in self.token), "Set a valid GITHUB_TOKEN in your environment")
         self.opener = opener or urllib.request.build_opener(NoRedirect())
 
     def request(self, method, path, payload=None):
@@ -215,17 +215,23 @@ def find_item(items, issue):
     return matches[0]
 
 
-def plan(store, c, gh):
-    # No private text from the store is used in an API request or plan.
-    states = {row["id"]: row["status"] for row in store.status()}
-    need(set(c["tasks"]) <= set(states), "Unknown configured local task")
-    need(all(states[t] in STATES for t in c["tasks"]), "Unsupported local task status")
+def repo_identity(gh, c):
     repo = c["repository"]
     meta = gh.request("GET", f"/repos/{repo}")
     need(meta.get("full_name", "").casefold() == repo.casefold() and type(meta.get("private")) is bool
          and type(meta.get("id")) is int and meta["id"] > 0,
          "Repository identity or visibility could not be verified")
     need(c["allow_public"] or meta["private"], "Public repository requires allow_public=true")
+    return {"repository_id": meta["id"], "public": not meta["private"]}
+
+
+def plan(store, c, gh):
+    # No private text from the store is used in an API request or plan.
+    states = store.sync_states()
+    need(set(c["tasks"]) <= set(states), "Unknown configured local task")
+    need(all(states[t] in STATES for t in c["tasks"]), "Unsupported local task status")
+    repo = c["repository"]
+    identity = repo_identity(gh, c)
     rows = gh.issues(repo)
     project = gh.project(c["project"], c["allow_public"]) if "project" in c else None
     items = gh.items(c["project"]) if project else []
@@ -252,8 +258,7 @@ def plan(store, c, gh):
                     entry["project_action"] = "none" if item["option"] == project["options"][state] else "set"
         entries.append(entry)
     # Include all selected configuration in the approval digest, but not in the displayed plan.
-    result = {"repository": repo, "repository_id": meta["id"], "public": not meta["private"],
-              "project": project, "entries": entries}
+    result = {"repository": repo, **identity, "project": project, "entries": entries}
     result["approval"] = digest({"plan": result, "configuration": c})
     return result
 
@@ -267,7 +272,18 @@ def apply(store, c, gh, approval):
     # are not transactional; never retry a failed write automatically.
     repo, project = fresh["repository"], fresh["project"]
     completed = []
+    local_ids = {alias: tid for tid, alias in c["tasks"].items()}
+    expected_repo = {k: fresh[k] for k in ("repository_id", "public")}
+    def recheck(e):
+        need(store.sync_states().get(local_ids[e["alias"]]) == e["status"],
+             "Local status changed during apply; generate a fresh plan")
+        need(repo_identity(gh, c) == expected_repo,
+             "Repository identity or visibility changed during apply; generate a fresh plan")
+        if project:
+            need(gh.project(c["project"], c["allow_public"]) == project,
+                 "Project configuration changed during apply; generate a fresh plan")
     for e in fresh["entries"]:
+        recheck(e)
         alias, state = e["alias"], e["status"]
         current = e["issue"]
         if e["issue_action"] == "create":
@@ -284,19 +300,24 @@ def apply(store, c, gh, approval):
             if e["issue_action"] == "update":
                 gh.request("PATCH", f"/repos/{repo}/issues/{current['number']}", {"body": body(alias, state)})
         if project:
-            need(gh.project(c["project"], c["allow_public"]) == project,
-                 "Project configuration changed during apply; generate a fresh plan")
+            recheck(e)
             item = find_item(gh.items(c["project"]), current["node_id"])
             if e["issue_action"] != "create":
                 need(item == e["item"], "Project item changed during apply; generate a fresh plan")
             if item is None:
                 item_id = gh.add_item(project["id"], current["node_id"])
+                item = find_item(gh.items(c["project"]), current["node_id"])
+                need(item is not None and item["id"] == item_id,
+                     "New project item is not yet visible; generate a fresh plan")
             else:
                 item_id = item["id"]
-                need(item["option"] is None or item["option"] in project["options"].values(),
-                     "Unmapped project status; resolve manually")
+            need(item["option"] is None or item["option"] in project["options"].values(),
+                 "Unmapped project status; resolve manually")
             desired = project["options"][state]
-            if item is None or item["option"] != desired:
+            if item["option"] != desired:
+                recheck(e)
+                need(find_item(gh.items(c["project"]), current["node_id"]) == item,
+                     "Project item changed during apply; generate a fresh plan")
                 gh.set_option(project["id"], item_id, project["field"], desired)
         completed.append({"alias": alias, "issue_number": current["number"], "status": state})
     return {"completed": completed, "notice": "Remote writes are not transactional. Generate a new plan to verify convergence."}

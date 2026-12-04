@@ -1,5 +1,7 @@
 # AI Research Orchestrator
 
+[![Tests](https://github.com/mahsagoli91/ai-research-orchestrator/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/mahsagoli91/ai-research-orchestrator/actions/workflows/tests.yml) [![PyPI](https://img.shields.io/pypi/v/ai-research-orchestrator)](https://pypi.org/project/ai-research-orchestrator/) [![Python](https://img.shields.io/pypi/pyversions/ai-research-orchestrator)](https://pypi.org/project/ai-research-orchestrator/)
+
 **Local-first coordination for research across humans and AI coding agents.**
 
 Research projects span many sessions, tools and reviewers. When a session ends or reaches a usage limit, the next agent needs the exact task specification, current state and remaining work—not a vague chat summary. This toolkit provides a durable, versioned record of that workflow, independent of any model provider.
@@ -8,7 +10,14 @@ Version 0.2.0a1 is a development alpha. It includes a Python CLI, a transactiona
 
 ## Install
 
-Python 3.10+; no third-party runtime dependencies. From a downloaded or cloned copy of this source repository:
+Python 3.10+; no third-party runtime dependencies. The published v0.1.0 release was installed successfully in a fresh Mac virtual environment on December 4, 2026. For the released version, create and activate a virtual environment, then run:
+
+```sh
+python -m pip install ai-research-orchestrator==0.1.0
+research --version
+```
+
+The GitHub integration described below belongs to the development version and is not in v0.1.0. To try the development code, clone the repository, select the reviewed development branch (or download its source), and run the following in that directory. The synthetic examples require a source checkout.
 
 ```sh
 python -m venv .venv
@@ -19,7 +28,7 @@ research --version
 research --help
 ```
 
-The package is not yet published to a package index. Building locally may require setuptools/wheel or access to obtain build dependencies. For development without installing, run `PYTHONPATH=src python -m research_orchestrator --help` on Unix/macOS (set `PYTHONPATH` appropriately on Windows).
+[PyPI release 0.1.0](https://pypi.org/project/ai-research-orchestrator/0.1.0/) is available; this development revision is not yet published. Building locally may require setuptools/wheel or access to obtain build dependencies. For development without installing, run `PYTHONPATH=src python -m research_orchestrator --help` on Unix/macOS (set `PYTHONPATH` appropriately on Windows).
 
 ## Five-minute example
 
@@ -102,7 +111,7 @@ research proof record examples/researchproof/claims.json C1 --reviewer demo-revi
 research proof audit examples/researchproof/claims.json --require-human
 ```
 
-Editing an evidence file invalidates matching review fingerprints. Evidence audits and task approvals are **separate gates** in v0.1; the task approval command does not automatically audit a claim ledger. Run both checks before accepting a research deliverable. See [ResearchProof documentation](docs/researchproof.md).
+Editing an evidence file invalidates matching review fingerprints. Evidence audits and task approvals are **separate gates**; the task approval command does not automatically audit a claim ledger. Run both checks before accepting a research deliverable. See [ResearchProof documentation](docs/researchproof.md).
 
 ## Privacy by default
 
@@ -121,6 +130,9 @@ Editing an evidence file invalidates matching review fingerprints. Evidence audi
 - [Privacy and publication checklist](docs/privacy.md)
 - [Agent protocol](AGENTS.md) and [templates](templates/)
 - [Contribution guidelines](CONTRIBUTING.md), [roadmap](ROADMAP.md), [changelog](CHANGELOG.md)
+- [Security reporting](SECURITY.md), [pilot feedback](docs/pilot-feedback.md), [release procedure](docs/publishing.md), [audit findings](docs/audit-v0.2.md)
+
+Share reproducible, sanitized feedback through the [issue tracker](https://github.com/mahsagoli91/ai-research-orchestrator/issues). Do not post actual research prompts, evidence or private repository information.
 
 ```sh
 python -m pip install -e .

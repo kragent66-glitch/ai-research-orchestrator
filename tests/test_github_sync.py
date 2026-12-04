@@ -123,6 +123,34 @@ class SyncTest(unittest.TestCase):
         with self.assertRaisesRegex(ResearchError, "edited"):
             plan(self.store, self.c, self.gh)
 
+    def test_local_state_changes_between_plan_and_write(self):
+        approved = plan(self.store, self.c, self.gh)["approval"]
+        original = self.gh.issues
+        def changed(repo):
+            result = original(repo)
+            self.store.start("T1", "agent")
+            return result
+        with patch.object(self.gh, "issues", side_effect=changed):
+            with self.assertRaisesRegex(ResearchError, "Local status changed"):
+                apply(self.store, self.c, self.gh, approved)
+        self.assertFalse(self.gh.writes)
+
+    def test_project_automation_unmapped_status(self):
+        self.project_config()
+        original = self.gh.add_item
+        def changed(project, issue):
+            result = original(project, issue)
+            self.gh.members[0]["option"] = "external-option"
+            return result
+        with patch.object(self.gh, "add_item", side_effect=changed):
+            with self.assertRaisesRegex(ResearchError, "Unmapped"):
+                self.run_apply()
+        self.assertEqual([w[0] for w in self.gh.writes], ["POST", "add"])
+
+    def test_export_does_not_read_full_task_status(self):
+        with patch.object(self.store, "status", side_effect=AssertionError("Private task data read")):
+            self.run_apply()
+
     def test_duplicate_marker(self):
         self.run_apply()
         self.gh.rows.append(dict(self.gh.rows[0], number=2))
@@ -197,6 +225,12 @@ class SyncTest(unittest.TestCase):
 
 
 class TransportTest(unittest.TestCase):
+    def test_reject_invalid_token_without_echo(self):
+        for token in ("secret\nheader", " secret", "secret\t"):
+            with self.assertRaises(ResearchError) as exc:
+                GitHub(token=token)
+            self.assertNotIn(token, str(exc.exception))
+
     def test_issue_pagination_and_pr_filter(self):
         gh = GitHub(token="dummy")
         with patch.object(gh, "request", side_effect=[
