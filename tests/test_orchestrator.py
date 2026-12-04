@@ -51,11 +51,11 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(len(self.store.status()), 1)
 
     def test_unsupported_database_preserved(self):
-        with sqlite3.connect(self.store.path) as db:
+        with contextlib.closing(sqlite3.connect(self.store.path)) as db, db:
             db.execute("PRAGMA user_version=42")
         with self.assertRaises(ResearchError):
             self.store.init()
-        with sqlite3.connect(self.store.path) as db:
+        with contextlib.closing(sqlite3.connect(self.store.path)) as db, db:
             self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 42)
             self.assertEqual(db.execute("SELECT count(*) FROM tasks").fetchone()[0], 1)
 
