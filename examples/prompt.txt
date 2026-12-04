@@ -1,0 +1,1 @@
+Compute the sum of the three fictional observations 3, 4 and 5. Record the result and supporting arithmetic. Preserve the input data. Request a separate review before approval.

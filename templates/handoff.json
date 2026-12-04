@@ -1,0 +1,14 @@
+{
+  "agent": "agent-id",
+  "prompt_revision": 1,
+  "status": "waiting",
+  "last_action": "Describe completed work",
+  "remaining_work": "Describe unfinished work",
+  "continuation_prompt": "Exact copy-ready next prompt",
+  "expected_deliverables": "Describe expected outputs",
+  "next_action": "Describe the next action",
+  "blocker": "Describe interruption",
+  "resume_at": null,
+  "next_agent": "next-agent-id",
+  "uncommitted_changes": "unknown"
+}

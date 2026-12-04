@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "claims": [
+    {
+      "id": "C1",
+      "statement": "The sum of the three synthetic observations is 12.",
+      "evidence": ["evidence/observations.csv"],
+      "reviews": []
+    }
+  ]
+}

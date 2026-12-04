@@ -1,0 +1,2 @@
+# Weekly review
+Run `research weekly-report` and inspect relevant repositories separately. Review priorities, deadlines in the next 14 days, overdue follow-ups, waiting work, tasks awaiting independent review or approval, stale tasks, and the exact next action for each. Confirm current issue/PR status and recorded decisions; do not infer completion. Mark uncertain items. Do not initiate outreach or change research files without authorization.
