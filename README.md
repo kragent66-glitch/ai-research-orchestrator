@@ -4,7 +4,7 @@
 
 Research projects span many sessions, tools and reviewers. When a session ends or reaches a usage limit, the next agent needs the exact task specification, current state and remaining work—not a vague chat summary. This toolkit provides a durable, versioned record of that workflow, independent of any model provider.
 
-Version 0.1.0 is an alpha release. It includes a Python CLI, a transactional SQLite workspace, reusable agent instructions, an evidence review ledger (ResearchProof), and a heuristic publication privacy scanner. It does not autonomously invoke models, execute prompts, synchronize GitHub Projects, or prove mathematical claims.
+Version 0.2.0a1 is a development alpha. It includes a Python CLI, a transactional SQLite workspace, reusable agent instructions, an evidence review ledger (ResearchProof), and a heuristic publication privacy scanner. It does not autonomously invoke models, execute prompts, or prove mathematical claims. Optional GitHub Issues and Projects status export is available with explicit dry-run approval; see [GitHub synchronization](docs/github-sync.md).
 
 ## Install
 
@@ -62,6 +62,7 @@ The task is now `approved`. This is a record of the supplied decisions, not auto
 | `approve` | Record researcher approval only after current passing reviews and no unresolved negative reviews |
 | `history` | Read prior prompts, handoffs, review decisions and state transitions |
 | `status`, `weekly-report` | Track active, waiting, overdue, review and stale tasks |
+| `github plan`, `github apply` | Preview and explicitly approve selected status export to GitHub Issues/Projects |
 | `proof` | Access bundled ResearchProof claim/evidence audit and review recording |
 | `privacy-scan` | Flag likely secrets, local account details, private files and custom terms |
 
@@ -105,7 +106,7 @@ Editing an evidence file invalidates matching review fingerprints. Evidence audi
 
 ## Privacy by default
 
-- Local storage only; no network requests, telemetry, AI API keys or automatic uploads.
+- Core workflows use local storage only; no telemetry or automatic uploads. The optional GitHub adapter makes authenticated requests only when explicitly invoked, and exports opaque aliases and statuses rather than private research text.
 - `.research/` stores sensitive prompts, handoffs and reviews. It is ignored by Git in the provided repository and by the nested ignore file created on initialization. Never force-add it.
 - Never publish your actual workspace, manuscripts, research data, issue history, collaborator details or private prompts. Store protected institutional data only in approved systems.
 - Scan a fresh public staging directory: `research privacy-scan ./staging`. Optionally provide a private denylist outside that directory using `--terms-file`.
@@ -116,6 +117,7 @@ Editing an evidence file invalidates matching review fingerprints. Evidence audi
 
 - [Workflow and handoff reference](docs/workflow.md)
 - [ResearchProof](docs/researchproof.md)
+- [Optional GitHub integration](docs/github-sync.md)
 - [Privacy and publication checklist](docs/privacy.md)
 - [Agent protocol](AGENTS.md) and [templates](templates/)
 - [Contribution guidelines](CONTRIBUTING.md), [roadmap](ROADMAP.md), [changelog](CHANGELOG.md)
