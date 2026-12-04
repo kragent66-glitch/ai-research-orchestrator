@@ -118,28 +118,39 @@ class Store:
             raise ResearchError("Refusing symlinked state path")
         if self.path.exists() and not self.path.is_file():
             raise ResearchError("State path is not a regular file")
+        for suffix in ("-journal", "-wal", "-shm"):
+            sidecar = self.path.with_name(self.path.name + suffix)
+            if sidecar.is_symlink() or (sidecar.exists() and not sidecar.is_file()):
+                raise ResearchError("Refusing unsafe SQLite sidecar")
 
     def init(self):
         self._safe()
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if self.path.exists():
-            with self.transaction():
-                pass
-            return False
-        # Exclusive creation; only one initializer may create a new database.
-        fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        os.close(fd)
-        try:
-            with closing(sqlite3.connect(self.path)) as db:
-                db.executescript(SCHEMA)
-        except Exception:
-            self.path.unlink(missing_ok=True)
-            raise
-        # A local ignore file protects state in ordinary Git usage; not an access control.
         ignore = self.directory / ".gitignore"
-        if not ignore.exists() and not ignore.is_symlink():
+        try:
             with ignore.open("x", encoding="utf-8") as f:
                 f.write("*\n")
+        except FileExistsError:
+            if ignore.is_symlink() or not ignore.is_file():
+                raise ResearchError("Unsafe workspace ignore file")
+        # Reserve the filename privately. SQLite serializes competing initializers.
+        try:
+            fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            self._safe()
+        else:
+            os.close(fd)
+        with closing(sqlite3.connect(self.path, timeout=10)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            version = db.execute("PRAGMA user_version").fetchone()[0]
+            if version == 1:
+                return False
+            if version or db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone():
+                raise ResearchError("Unsupported or incomplete state database")
+            # executescript would commit the transaction before executing the DDL.
+            for statement in SCHEMA.split(";"):
+                if statement.strip():
+                    db.execute(statement)
         return True
 
     @contextmanager
@@ -298,11 +309,16 @@ class Store:
         if days < 0 or stale_days < 0:
             raise ResearchError("Report day counts must be nonnegative")
         at = datetime.now(timezone.utc)
+        try:
+            deadline = at + timedelta(days=days)
+            stale_before = at - timedelta(days=stale_days)
+        except OverflowError:
+            raise ResearchError("Report day counts exceed the supported date range") from None
         rows = [t for t in self.status() if t["status"] != "approved"]
         def due(v, limit): return v is not None and datetime.fromisoformat(v) <= limit
         return {"as_of":at.isoformat(),"open":len(rows),
-                "deadlines": [t for t in rows if due(t["due"],at+timedelta(days=days))],
+                "deadlines": [t for t in rows if due(t["due"],deadline)],
                 "waiting": [t for t in rows if t["status"] == "waiting"],
                 "followups_due": [t for t in rows if t["status"] == "waiting" and due(t["resume_at"],at)],
                 "awaiting_review": [t for t in rows if t["status"] == "review"],
-                "stale": [t for t in rows if due(t["updated"],at-timedelta(days=stale_days))]}
+                "stale": [t for t in rows if due(t["updated"],stale_before)]}

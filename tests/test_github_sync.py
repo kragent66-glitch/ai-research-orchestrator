@@ -1,4 +1,5 @@
 """Mock-only synchronization tests. No tokens or network required."""
+import io
 import json
 import tempfile
 import unittest
@@ -26,7 +27,8 @@ class FakeGitHub:
 
     def request(self, method, path, payload=None):
         if method == "GET" and path == "/repos/" + REPO:
-            return {"full_name": REPO, "private": not self.public, "id": 42}
+            return {"full_name": REPO, "private": not self.public,
+                    "visibility": "public" if self.public else "private", "id": 42}
         if method == "GET":
             return dict(self.rows[0])
         self.writes.append((method, path, payload))
@@ -147,6 +149,77 @@ class SyncTest(unittest.TestCase):
                 self.run_apply()
         self.assertEqual([w[0] for w in self.gh.writes], ["POST", "add"])
 
+    def test_new_default_requires_separate_approval(self):
+        self.project_config()
+        initial = plan(self.store, self.c, self.gh)
+        self.assertEqual(initial["entries"][0]["project_action"], "add_and_set")
+        add = self.gh.add_item
+        def with_default(project, issue):
+            result = add(project, issue)
+            self.gh.members[0]["option"] = "waiting"
+            return result
+        with patch.object(self.gh, "add_item", side_effect=with_default):
+            with self.assertRaisesRegex(ResearchError, "different status"):
+                apply(self.store, self.c, self.gh, initial["approval"])
+        self.assertEqual([w[0] for w in self.gh.writes], ["POST", "add"])
+        fresh = plan(self.store, self.c, self.gh)
+        self.assertEqual(fresh["entries"][0]["item"]["option"], "waiting")
+        apply(self.store, self.c, self.gh, fresh["approval"])
+        self.assertEqual(self.gh.members[0]["option"], "ready")
+
+    def test_duplicate_appearing_after_replan_stops_patch(self):
+        self.run_apply()
+        self.store.start("T1", "operator")
+        approved = plan(self.store, self.c, self.gh)["approval"]
+        current = self.gh.issues(REPO)
+        duplicate = dict(current[0], number=2, node_id="I_2")
+        with patch.object(self.gh, "issues", side_effect=[current, [*current, duplicate]]):
+            with self.assertRaisesRegex(ResearchError, "Duplicate"):
+                apply(self.store, self.c, self.gh, approved)
+        self.assertEqual(len(self.gh.writes), 1)
+
+    def test_lost_create_response_recovers_without_repeating_create(self):
+        request = self.gh.request
+        def lost(method, path, payload=None):
+            result = request(method, path, payload)
+            if method == "POST":
+                raise ResearchError("Synthetic lost response")
+            return result
+        with patch.object(self.gh, "request", side_effect=lost):
+            with self.assertRaisesRegex(ResearchError, "lost"):
+                self.run_apply()
+        self.run_apply()
+        self.assertEqual([w[0] for w in self.gh.writes], ["POST"])
+
+    def test_changed_configuration_stops_apply(self):
+        path = Path(self.tmp.name) / "config.json"
+        path.write_text(json.dumps({**self.c, "allow_public": True}))
+        approved = plan(self.store, self.c, self.gh)["approval"]
+        with self.assertRaisesRegex(ResearchError, "Configuration changed"):
+            apply(self.store, self.c, self.gh, approved, path)
+        self.assertFalse(self.gh.writes)
+
+    def test_visibility_change_during_apply(self):
+        approved = plan(self.store, self.c, self.gh)["approval"]
+        get = self.gh.request
+        calls = 0
+        def changed(method, path, payload=None):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                self.gh.public = True
+            return get(method, path, payload)
+        with patch.object(self.gh, "request", side_effect=changed):
+            with self.assertRaisesRegex(ResearchError, "Public repository"):
+                apply(self.store, self.c, self.gh, approved)
+        self.assertFalse(self.gh.writes)
+
+    def test_both_identifiers_removed_requires_manual_inventory(self):
+        self.run_apply()
+        self.gh.rows[0].update(title="Human title", body="Human note")
+        fresh = plan(self.store, self.c, self.gh)
+        self.assertEqual(fresh["entries"][0]["issue_action"], "create")
+
     def test_export_does_not_read_full_task_status(self):
         with patch.object(self.store, "status", side_effect=AssertionError("Private task data read")):
             self.run_apply()
@@ -169,6 +242,36 @@ class SyncTest(unittest.TestCase):
             plan(self.store, self.c, self.gh)
         self.c["allow_public"] = True
         self.assertTrue(plan(self.store, self.c, self.gh)["public"])
+
+    def test_internal_repository_is_not_private_opt_in(self):
+        metadata = {"full_name": REPO, "id": 42, "private": True, "visibility": "internal"}
+        with patch.object(self.gh, "request", return_value=metadata):
+            with self.assertRaisesRegex(ResearchError, "visibility"):
+                self.run_apply()
+        self.assertFalse(self.gh.writes)
+
+    def test_issues_round_trip_through_http_transport(self):
+        fake = self.gh
+        observed = []
+        class Opener:
+            def open(self, req, timeout):
+                method, path = req.get_method(), req.selector
+                payload = json.loads(req.data) if req.data is not None else None
+                observed.append((method, path, payload))
+                if method == "GET" and "?" in path:
+                    data = fake.issues(REPO)
+                else:
+                    data = fake.request(method, path, payload)
+                return io.BytesIO(json.dumps(data).encode())
+        transport = GitHub(token="dummy", opener=Opener())
+        original = plan(self.store, self.c, transport)
+        self.assertTrue(all(method == "GET" for method, _, _ in observed))
+        apply(self.store, self.c, transport, original["approval"])
+        fresh = plan(self.store, self.c, transport)
+        apply(self.store, self.c, transport, fresh["approval"])
+        writes = [(method, path, payload) for method, path, payload in observed if method != "GET"]
+        self.assertEqual(writes, [("POST", "/repos/" + REPO + "/issues",
+                                   {"title": title(ALIAS), "body": body(ALIAS, "ready")})])
 
     def test_public_project_requires_opt_in(self):
         self.project_config()
@@ -234,11 +337,23 @@ class TransportTest(unittest.TestCase):
     def test_issue_pagination_and_pr_filter(self):
         gh = GitHub(token="dummy")
         with patch.object(gh, "request", side_effect=[
-            [{"number": n} for n in range(100)],
-            [{"number": 101, "pull_request": {}}, {"number": 102}],
+            [{"number": n, "title": "Synthetic", "body": None} for n in range(100)],
+            [{"number": 101, "title": "PR", "body": None, "pull_request": {}}, {"number": 102, "title": "Issue", "body": None}],
         ]) as request:
             self.assertEqual(len(gh.issues(REPO)), 101)
             self.assertIn("page=2", request.call_args.args[1])
+
+    def test_partial_inventory_rejected(self):
+        gh = GitHub(token="dummy")
+        with patch.object(gh, "request", return_value=[{"number": 1}]):
+            with self.assertRaisesRegex(ResearchError, "inventory"):
+                gh.issues(REPO)
+
+    def test_partial_graphql_data_rejected(self):
+        gh = GitHub(token="dummy")
+        with patch.object(gh, "request", return_value={"data": {"node": None}, "errors": [{}]}):
+            with self.assertRaises(ResearchError):
+                gh.graphql("query { viewer { login } }", {})
 
     def test_graphql_errors_are_sanitized(self):
         gh = GitHub(token="dummy")

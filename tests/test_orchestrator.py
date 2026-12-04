@@ -1,6 +1,10 @@
 import contextlib
 import io
 import json
+import sqlite3
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
 import tempfile
 import unittest
 from pathlib import Path
@@ -29,6 +33,47 @@ class WorkflowTests(unittest.TestCase):
 
     def test_init_idempotent_and_ignored(self):
         self.assertFalse(self.store.init()); self.assertEqual((self.root/'.research/.gitignore').read_text(),'*\n')
+    def test_concurrent_init_recovers_reserved_empty_file(self):
+        second = Store(self.root / "second")
+        second.directory.mkdir(parents=True)
+        second.path.touch()
+        with ThreadPoolExecutor(4) as pool:
+            results = list(pool.map(lambda _: second.init(), range(4)))
+        self.assertEqual(results.count(True), 1)
+        second.create("A", "title", "demo", "goal", "result")
+        self.assertEqual(second.status()[0]["id"], "A")
+
+    def test_init_repairs_missing_ignore(self):
+        ignore = self.store.directory / ".gitignore"
+        ignore.unlink()
+        self.assertFalse(self.store.init())
+        self.assertEqual(ignore.read_text(), "*\n")
+        self.assertEqual(len(self.store.status()), 1)
+
+    def test_unsupported_database_preserved(self):
+        with sqlite3.connect(self.store.path) as db:
+            db.execute("PRAGMA user_version=42")
+        with self.assertRaises(ResearchError):
+            self.store.init()
+        with sqlite3.connect(self.store.path) as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 42)
+            self.assertEqual(db.execute("SELECT count(*) FROM tasks").fetchone()[0], 1)
+
+    def test_weekly_date_range_cli(self):
+        result = subprocess.run([sys.executable, "-m", "research_orchestrator", "--root",
+                                 str(self.root), "weekly-report", "--days", "9999999999"],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("date range", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+
+    def test_database_transaction_rolls_back_after_insert(self):
+        with self.assertRaises(RuntimeError):
+            with self.store.transaction() as db:
+                db.execute("UPDATE tasks SET status='waiting'")
+                raise RuntimeError("synthetic interruption")
+        self.assertEqual(self.store.status()[0]["status"], "draft")
+
     def test_duplicate_task(self):
         with self.assertRaises(ResearchError): self.store.create('T1','a','b','c','d')
     def test_invalid_id(self):
@@ -138,6 +183,19 @@ class PrivacyTests(unittest.TestCase):
         self.assertEqual(scan(self.root)['findings'][0]['rule'],'local-user-path')
     def test_custom_terms(self):
         (self.root/'name.txt').write_text('Private manuscript name'); self.assertEqual(scan(self.root,['MANUSCRIPT'])['findings'][0]['rule'],'custom-term-1')
+    def test_sensitive_filename_report_is_redacted(self):
+        synthetic = "ghp_" + "X" * 32
+        (self.root / synthetic).touch()
+        report = scan(self.root)
+        self.assertEqual(report["findings"], [{"path": "<redacted>", "rule": "token-shape", "line": None}])
+        self.assertNotIn(synthetic, json.dumps(report))
+
+    def test_sqlite_sidecar_names(self):
+        names = {"state.db-journal", "other.sqlite-wal", "STATE.SQLITE3-SHM"}
+        for name in names:
+            (self.root / name).touch()
+        self.assertEqual({f["path"] for f in scan(self.root)["findings"]}, names)
+
     def test_binary_and_oversize(self):
         (self.root/'bin').write_bytes(b'\x00\xff'); (self.root/'big').write_bytes(b'x'*20)
         self.assertEqual({f['rule'] for f in scan(self.root,max_bytes=10)['findings']},{'binary-manual-review','oversize-manual-review'})

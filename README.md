@@ -17,7 +17,7 @@ python -m pip install ai-research-orchestrator==0.1.0
 research --version
 ```
 
-The GitHub integration described below belongs to the development version and is not in v0.1.0. To try the development code, clone the repository, select the reviewed development branch (or download its source), and run the following in that directory. The synthetic examples require a source checkout.
+The GitHub integration described below belongs to the development version and is not in v0.1.0. To try the development code, clone the repository, switch to `feature/github-sync-v0.2` (or download that branch), and run the following in the checkout. The source checkout and source distribution both include the synthetic examples.
 
 ```sh
 python -m venv .venv
