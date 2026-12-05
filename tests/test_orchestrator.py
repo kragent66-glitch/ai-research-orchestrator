@@ -1,6 +1,8 @@
 import contextlib
 import io
 import json
+import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -11,6 +13,123 @@ from pathlib import Path
 from research_orchestrator.store import Store, ResearchError, validate_handoff, read_json
 from research_orchestrator.cli import main
 from research_orchestrator.privacy import scan
+
+
+@unittest.skipUnless(shutil.which("git"), "Git is required to test worktree behavior")
+class WorkspaceIgnoreTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.repo = Path(temp.name) / "repository"
+        self.repo.mkdir()
+        self.git("init", "-q")
+        self.root = self.repo / "nested workspace"
+        self.state = self.root / ".research"
+        self.state.mkdir(parents=True)
+        self.ignore = self.state / ".gitignore"
+
+    def git(self, *args):
+        return subprocess.check_output(["git", "-c", "core.excludesFile=" + os.devnull,
+                                        "-C", str(self.repo), *args])
+
+    def init_cli(self, **env):
+        return subprocess.run([sys.executable, "-m", "research_orchestrator", "--root", str(self.root), "init"],
+                              capture_output=True, text=True, env={**os.environ, **env}, check=True)
+
+    def test_empty_ignore_protects_arbitrary_payloads_before_git_add(self):
+        self.ignore.touch()
+        (self.state / "github-sync.json").touch()
+        (self.state / "subdir").mkdir()
+        (self.state / "subdir" / "notes.txt").touch()
+        self.assertEqual(self.init_cli().stderr, "")
+        self.assertEqual(self.ignore.read_bytes(), b"*\n")
+        for name in ("state.sqlite3", "state.sqlite3-wal", "state.sqlite3-journal", "state.sqlite3-shm",
+                     "github-sync.lock", "github-sync.json", "subdir/notes.txt"):
+            self.git("check-ignore", "--quiet", "--", str(self.state / name))
+        self.git("add", "--all")
+        self.assertEqual(self.git("ls-files", "--cached"), b"")
+
+    def test_repair_appends_after_exception_and_preserves_original_bytes(self):
+        original = b"# local \xff comment\r\n*\r\n!state.sqlite3"
+        self.ignore.write_bytes(original)
+        self.init_cli()
+        repaired = self.ignore.read_bytes()
+        self.assertEqual(repaired, original + b"\r\n*\r\n")
+        self.git("check-ignore", "--quiet", "--", str(self.state / "state.sqlite3"))
+        self.assertIn("already initialized", self.init_cli().stdout)
+        self.assertEqual(self.ignore.read_bytes(), repaired)
+
+    def test_sufficient_rules_and_tracked_control_file_remain_untouched(self):
+        original = b"/*\n!/.gitignore\n# team instructions\n"
+        self.ignore.write_bytes(original)
+        self.git("add", "--", str(self.ignore))
+        self.assertEqual(self.init_cli().stderr, "")
+        self.assertEqual(self.ignore.read_bytes(), original)
+        self.assertEqual(self.git("ls-files", "--modified"), b"")
+
+    def test_tracked_files_warn_without_revealing_names_or_changing_index(self):
+        payload = self.state / "sensitive name.txt"
+        payload.write_bytes(b"synthetic")
+        self.git("add", "--", str(payload))
+        before = self.git("ls-files", "--stage", "-z")
+        for _ in range(2):
+            result = self.init_cli()
+            self.assertIn("already tracks files under .research/", result.stderr)
+            self.assertNotIn(payload.name, result.stderr)
+            self.assertEqual(self.git("ls-files", "--stage", "-z"), before)
+            self.assertEqual(payload.read_bytes(), b"synthetic")
+
+    def test_reinit_warns_about_committed_database_and_preserves_state(self):
+        store = Store(self.root)
+        store.init()
+        store.create("S1", "title", "demo", "goal", "acceptance")
+        self.ignore.write_bytes(b"*.log\n")
+        database = self.state / "state.sqlite3"
+        self.git("add", "--", str(database))
+        self.git("-c", "user.name=Test", "-c", "user.email=test",
+                 "-c", "commit.gpgSign=false", "commit", "-qm", "Synthetic fixture")
+        before = self.git("ls-files", "--stage", "-z")
+        self.assertIn("already tracks", self.init_cli().stderr)
+        self.assertEqual(self.git("ls-files", "--stage", "-z"), before)
+        self.assertEqual(self.git("diff", "--name-only", "HEAD"), b"")
+        self.assertEqual(store.status()[0]["id"], "S1")
+        self.git("check-ignore", "--quiet", "--no-index", "--", str(database))
+
+    def test_hard_link_repair_preserves_external_rules(self):
+        original = self.repo / "shared-rules"
+        original.write_bytes(b"*.log\n")
+        try:
+            os.link(original, self.ignore)
+        except OSError:
+            self.skipTest("Hard links unavailable")
+        with self.assertRaisesRegex(ResearchError, "hard-linked"):
+            Store(self.root).init()
+        self.assertFalse((self.state / "state.sqlite3").exists())
+        self.assertEqual(original.read_bytes(), b"*.log\n")
+
+    def test_oversized_ignore_is_refused_before_database_creation(self):
+        with self.ignore.open("wb") as f:
+            f.truncate(100 * 1024 * 1024)
+        with self.assertRaisesRegex(ResearchError, "size limit"):
+            Store(self.root).init()
+        self.assertFalse((self.state / "state.sqlite3").exists())
+
+    def test_unavailable_git_warns_and_still_protects_workspace(self):
+        result = self.init_cli(PATH="")
+        self.assertIn("Could not check the local Git index", result.stderr)
+        self.git("check-ignore", "--quiet", "--", str(self.state / "state.sqlite3"))
+
+    def test_symlinked_ignore_is_refused_before_database_creation(self):
+        outside = self.repo / "outside"
+        outside.write_bytes(b"keep")
+        try:
+            self.ignore.symlink_to(outside)
+        except OSError:
+            self.skipTest("Symlinks unavailable")
+        with self.assertRaisesRegex(ResearchError, "Unsafe workspace ignore file"):
+            Store(self.root).init()
+        self.assertFalse((self.state / "state.sqlite3").exists())
+        self.assertEqual(outside.read_bytes(), b"keep")
 
 
 class WorkflowTests(unittest.TestCase):

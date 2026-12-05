@@ -116,7 +116,7 @@ Editing an evidence file invalidates matching review fingerprints. Evidence audi
 ## Privacy by default
 
 - Core workflows use local storage only; no telemetry or automatic uploads. The optional GitHub adapter makes authenticated requests only when explicitly invoked, and exports opaque aliases and statuses rather than private research text.
-- `.research/` stores sensitive prompts, handoffs and reviews. It is ignored by Git in the provided repository and by the nested ignore file created on initialization. Never force-add it.
+- `.research/` stores sensitive prompts, handoffs and reviews. Initialization repairs missing or incomplete workspace ignore rules and warns if the local Git index already contains workspace payloads. Review that warning before committing.
 - Never publish your actual workspace, manuscripts, research data, issue history, collaborator details or private prompts. Store protected institutional data only in approved systems.
 - Scan a fresh public staging directory: `research privacy-scan ./staging`. Optionally provide a private denylist outside that directory using `--terms-file`.
 - Findings give file locations and rule names, not matching text. Paths themselves may be sensitive. Binary files, symlinks and oversized files are flagged for manual review. Git history and listed skipped directories are outside the scanner's scope.

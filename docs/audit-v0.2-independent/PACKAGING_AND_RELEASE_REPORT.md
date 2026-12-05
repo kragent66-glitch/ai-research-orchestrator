@@ -41,3 +41,7 @@ Only the `pypi` environment job requests id-token: write. The expected publisher
 ## A12 follow-up distribution
 
 The isolated build at implementation commit `a502e7c205a91ae0bb1707df98e6ce789d194bcd` produced a 17-file wheel and a 59-file source distribution for 0.2.0a1. Both passed `twine check --strict`. The wheel included `research_orchestrator/github_state.py`. In a fresh environment outside the checkout, both packages resolved to installed paths, all 113 tests and the synthetic demo passed, and the installed CLI exposed `github reconcile`. The source archive included all ten audit reports and the regression tests. An independent wheel build from that sdist produced identical uncompressed member contents. [Reproduction commands](TEST_REPORT.md) · [Final-head CI](https://github.com/mahsagoli91/ai-research-orchestrator/pull/6/checks)
+
+## A13 follow-up distribution
+
+A clean export of the candidate built a 0.2.0a1 wheel (17 files) and sdist (59 files). Both passed strict Twine validation. Neither archive contained workspace state or Git metadata. A fresh environment installed the wheel with `--no-index`. Outside the source tree, both packages resolved inside that environment, both entry points ran, all 122 tests passed and the synthetic demo completed. A separate build from the sdist reproduced every wheel member’s name and uncompressed bytes. [Reproduction commands](TEST_REPORT.md)

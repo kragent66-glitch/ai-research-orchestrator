@@ -1,6 +1,6 @@
 # Independent technical and release audit
 
-**Decision for the reviewed code: hold PR #5 and publication.** Its publishing workflow used an affected PyPA action. A separate audit branch addresses this and eleven other findings. The revised candidate still needs maintainer review, complete hosted CI and a disposable live synchronization exercise.
+**Decision for the reviewed code: hold PR #5 and publication.** Its publishing workflow used an affected PyPA action. A separate audit branch addresses this and twelve other findings. The revised candidate still needs maintainer review, complete hosted CI and a disposable live synchronization exercise.
 
 The baseline is public PR #5 at `3fc936426c43a02c3be5c49ce7d8b619a305a42f`. Fetched main was `995cb355ad66a4442df3521c50b3cca8a98e02f8`. The checkout began clean. Branch `audit/v0.2-release-review` starts at the PR head. The first round of implementation and regression tests is at `7d63402576d8fb68a4a54190935748154a9eb9c2`. Subsequent audit documentation belongs to the same branch. The original prompt is the supplied attachment, revision 1, SHA-256 `ef7523a8c7ff1cc2ad1a4bd96b8386ac2e31c927c441646f992c64dcb9620303`. Codex performed the source review and implemented the proposed corrections. Human acceptance remains open.
 
@@ -18,6 +18,10 @@ See the [findings register](FINDINGS_REGISTER.md) for original line references, 
 
 **A04.** Two callers loaded one valid ledger. The first recorded a failing decision. Recording a pass from the older snapshot removed the failure and left only the pass. Atomic replacement protected the JSON file from partial writes while permitting the lost update. The new writer lock plus a snapshot comparison preserves the first review. A failed disk replacement now leaves caller memory and disk in agreement. A reviewer must reload and reconsider a changed ledger. External editors, abrupt process exit with a lock present and evidence edited outside the lock remain operational considerations.
 
+**A13. Workspace ignore rules and tracked state.** At PR #6 head `f5f095f100ef13a1890d519086897895b62d4134`, initialization in a new Git repository accepted an empty `.research/.gitignore`. Git listed the new database as untracked and accepted an ordinary `git add` of it. A second initialization returned success without mentioning the indexed database. This confirms an accidental-disclosure path using synthetic data. No disclosure of actual research data was observed.
+
+The correction installs the workspace catch-all before opening SQLite, including on reinitialization. Existing rule bytes are preserved. A later allow rule for a payload requires a final protective rule. A local index query warns about tracked payloads without exposing their names. The database, other workspace files, index entries and history remain under the user's control. The scope is the containing worktree's default index. Forced adds, historical commits and subsequent manual rule changes remain outside this check.
+
 ### Medium
 
 **A03.** A tag could resolve to a different version-compatible main ancestor than the commit the owner reviewed. Ancestry checks the branch relationship. The revised workflow also compares an independently supplied 40-character SHA against the peeled tag. Local verification using the existing v0.1.0 tag succeeded with its real SHA and refused a mismatch. Whoever approves the environment must still verify where the supplied SHA came from.
@@ -28,7 +32,7 @@ See the [findings register](FINDINGS_REGISTER.md) for original line references, 
 
 **A07.** The baseline CLI read its allowlist and mapping once. An edit to that file during a multi-step apply could neither revoke nor change the old in-memory decision. The revised CLI compares the validated file with the approved snapshot during rechecks. The changed-configuration fixture stopped without a write. A subsequent edit can still race the network call.
 
-**A08.** The baseline reserved the final database path before installing the schema and created its ignore file afterwards. A reserved empty file prevented retry, and repeating init after losing the ignore file left it missing. In a four-initializer synthetic fixture exactly one initializer now installs the schema and the other callers reuse it. A version-42 database and its rows survived refusal. A nonempty, partially initialized legacy database requires inspection and backup before recovery. The user controls any pre-existing custom ignore rules.
+**A08.** The baseline reserved the final database path before installing the schema and created its ignore file afterwards. A reserved empty file prevented retry, and repeating init after losing the ignore file left it missing. In a four-initializer synthetic fixture exactly one initializer now installs the schema and the other callers reuse it. A version-42 database and its rows survived refusal. A nonempty, partially initialized legacy database requires inspection and backup before recovery. The later A13 follow-up covers incomplete custom ignore rules.
 
 **A09.** Check two names for the same regular evidence file in one claim. The original ledger passed validation because only the strings were compared. The revised reader rejects the duplicate physical identity and the ledger's own identity. Portable filename checks now reject ambiguous Windows device, stream and trailing-dot/space syntax on every platform. Schema-1 fingerprints and reviewer keys are unchanged. A hard link outside the tree with only one in-tree name cannot be attributed to an origin by inspecting its path.
 

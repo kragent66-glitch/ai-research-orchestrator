@@ -17,3 +17,8 @@ The expanded suite adds 22 test methods. It also supplies representative title/b
 ## Revision 2 — durable issue association
 
 The follow-up to `72bbb05` adds `github_state.py` for workspace locking and one optional SQLite table. The adapter and CLI use three persisted phases: ready after an operator confirms absence, pending before sending a create, and bound after identity verification. A fresh preview exposes adoption of uniquely identified legacy issues. Existing schemas, config files and remote issue/project payloads remain compatible. Old approval digests must be regenerated. First-time or unidentifiable legacy aliases now require local reconciliation. The new regression fixtures use separate processes, independent workspaces and mocked HTTP failures.
+
+
+## Revision 3 — workspace ignore protection
+
+A13 repairs incomplete workspace ignore coverage during `init`, keeping existing rules and task data. The CLI warns if the containing Git worktree already indexes payloads under the selected workspace. Its index check does not list filenames or modify Git state. Database schema, package version and runtime Python dependencies are unchanged.

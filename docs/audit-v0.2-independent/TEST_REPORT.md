@@ -19,6 +19,12 @@ Seventeen new cases exercise the shipped reconciliation command, adoption, missi
 
 A workspace created and populated with the original `72bbb05` CLI acquired a durable association using the new adapter and synthetic responses. The previous CLI could still read the task afterwards. The database retained user_version 1. Earlier adapter versions bypass the new writer protocol and must be retired as writers. For installed-package and artifact evidence see the [packaging report](PACKAGING_AND_RELEASE_REPORT.md).
 
+## Revision 3 workspace initialization (A13)
+
+At `f5f095f100ef13a1890d519086897895b62d4134`, all 113 existing tests passed. In a separate temporary Git repository, an empty ignore file let an ordinary `git add` stage the newly initialized database. Reinitializing that workspace gave no warning. The corrected CLI warned on the same index, left its entries intact and installed a rule that Git recognized for the database.
+
+Nine new tests exercise initialization from a nested directory in a real temporary repository. They check Git’s ignore decisions and index entries, preservation of custom rule bytes and an existing SQLite task, repeated initialization, warnings for staged and committed files, and error handling for an unavailable Git executable or unsafe ignore file. The tests use fictional data. The full 122-test suite passed with zero skips and the demo passed on both macOS interpreters (3.10.22 and 3.12.2). The clean installed wheel also passed all 122 tests and the demo. [Distribution checks](PACKAGING_AND_RELEASE_REPORT.md)
+
 ## Reproduce
 
 Run the source commands at the respective Git commit. The suite uses synthetic temporary directories and fake transports.

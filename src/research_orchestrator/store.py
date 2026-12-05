@@ -1,9 +1,12 @@
 """Transactional task store. Never executes or transmits recorded prompts."""
 from __future__ import annotations
 import json
+import logging
 import os
 import re
 import sqlite3
+import stat
+import subprocess
 from contextlib import contextmanager, closing
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
@@ -107,6 +110,68 @@ def read_json(path):
     return json.loads(Path(path).read_text(encoding="utf-8"), object_pairs_hook=unique)
 
 
+def protect_workspace_files(directory):
+    """Preserve the existing rules, giving private workspace contents final precedence."""
+    ignore = directory / ".gitignore"
+    # Git counts a synthetic trailing LF towards its 100 MiB pattern buffer limit.
+    max_size = 100 * 1024 * 1024 - 1
+    try:
+        info = ignore.lstat()
+    except FileNotFoundError:
+        info = None
+    covered = False
+    separator = b""
+    newline = b"\n"
+    if info is not None:
+        if not stat.S_ISREG(info.st_mode):
+            raise ResearchError("Unsafe workspace ignore file")
+        if info.st_size > max_size:
+            raise ResearchError("Workspace ignore file exceeds Git's size limit")
+        with ignore.open("rb") as existing:
+            for line in existing:
+                rule = line.removesuffix(b"\n").removesuffix(b"\r")
+                if rule in (b"*", b"/*"):
+                    covered = True
+                elif rule.startswith(b"!") and rule not in (b"!.gitignore", b"!/.gitignore"):
+                    covered = False
+                if line.endswith(b"\r\n"):
+                    newline = b"\r\n"
+                separator = b"" if line.endswith(b"\n") else newline
+        if covered:
+            return
+        if info.st_nlink > 1:
+            raise ResearchError("Refusing to edit a hard-linked workspace ignore file")
+    addition = separator + b"*" + newline
+    if info is not None and info.st_size + len(addition) > max_size:
+        raise ResearchError("Workspace ignore file would exceed Git's size limit")
+    with ignore.open("ab") as f:
+        f.write(addition)
+
+
+def warn_if_workspace_tracked(root):
+    """Inspect only the containing worktree's index. Never print its filenames."""
+    if not any((parent / ".git").exists() for parent in (root, *root.parents)):
+        return
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env["GIT_NO_LAZY_FETCH"] = "1"
+    env["GIT_ALLOW_PROTOCOL"] = ""  # This index check is local, including in partial clones.
+    try:
+        result = subprocess.run(
+            ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "ls-files", "--cached", "-z",
+             "--", ".research/", ":(exclude).research/.gitignore"],
+            cwd=root, env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False,
+        )
+    except OSError:
+        result = None
+    if result is None or result.returncode:
+        logging.getLogger(__name__).warning("Could not check the local Git index for tracked workspace files.")
+    elif result.stdout:
+        logging.getLogger(__name__).warning(
+            "Warning: Git already tracks files under .research/. Ignore rules do not protect tracked files. "
+            "Review the index before committing or pushing."
+        )
+
+
 class Store:
     def __init__(self, root):
         self.root = Path(root).resolve()
@@ -126,13 +191,8 @@ class Store:
     def init(self):
         self._safe()
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        ignore = self.directory / ".gitignore"
-        try:
-            with ignore.open("x", encoding="utf-8") as f:
-                f.write("*\n")
-        except FileExistsError:
-            if ignore.is_symlink() or not ignore.is_file():
-                raise ResearchError("Unsafe workspace ignore file")
+        warn_if_workspace_tracked(self.root)
+        protect_workspace_files(self.directory)
         # Reserve the filename privately. SQLite serializes competing initializers.
         try:
             fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
