@@ -25,6 +25,8 @@ At `f5f095f100ef13a1890d519086897895b62d4134`, all 113 existing tests passed. In
 
 Nine new tests exercise initialization from a nested directory in a real temporary repository. They check Git’s ignore decisions and index entries, preservation of custom rule bytes and an existing SQLite task, repeated initialization, warnings for staged and committed files, and error handling for an unavailable Git executable or unsafe ignore file. The tests use fictional data. The full 122-test suite passed with zero skips and the demo passed on both macOS interpreters (3.10.22 and 3.12.2). The clean installed wheel also passed all 122 tests and the demo. [Distribution checks](PACKAGING_AND_RELEASE_REPORT.md)
 
+The first A13 Windows run exposed a fixture error. Git for Windows rejected the `nul` device as a value for `core.excludesFile` during four staging tests. The fixture now supplies an empty regular file outside the temporary repository on every platform. [Windows job log](https://github.com/mahsagoli91/ai-research-orchestrator/actions/runs/47460821544/job/145485647345)
+
 ## Reproduce
 
 Run the source commands at the respective Git commit. The suite uses synthetic temporary directories and fake transports.

@@ -20,6 +20,8 @@ class WorkspaceIgnoreTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
+        self.excludes = Path(temp.name) / "empty-excludes"
+        self.excludes.touch()
         self.repo = Path(temp.name) / "repository"
         self.repo.mkdir()
         self.git("init", "-q")
@@ -29,7 +31,7 @@ class WorkspaceIgnoreTests(unittest.TestCase):
         self.ignore = self.state / ".gitignore"
 
     def git(self, *args):
-        return subprocess.check_output(["git", "-c", "core.excludesFile=" + os.devnull,
+        return subprocess.check_output(["git", "-c", "core.excludesFile=" + str(self.excludes),
                                         "-C", str(self.repo), *args])
 
     def init_cli(self, **env):
