@@ -64,3 +64,11 @@
 ### `Managed issue #N was edited; inspect and restore its managed fields`
 - **Cause:** The GitHub issue's title or managed body text was manually altered, or it was closed.
 - **Fix:** Inspect issue `#N` on GitHub. Restore the canonical title (`Research task <alias>`) and body format (or reopen if closed) before re-running `github plan`.
+
+### `New project item is not yet visible; generate a fresh plan`
+- **Cause:** GitHub's GraphQL `ProjectV2.items` query can exhibit brief read-after-write lag immediately after `addProjectV2ItemById`. The adapter fails closed so it will not overwrite a status it has not verified.
+- **Fix:** Wait 2–5 seconds and run `research --root . github plan --config CONFIG`. Confirm the item now appears (`project_action: "set"` with no duplicate), then apply the fresh digest.
+
+### `Managed issue is closed; resolve manually` after reopening an issue on a Projects V2 board
+- **Cause:** Default Projects V2 boards enable built-in `Item closed` and `Auto-close issue` workflows on GitHub's built-in `Status` field. Closing the issue can move `Status` to `Done`, and subsequent board actions can re-close the reopened issue.
+- **Fix:** Clear or reset GitHub's built-in `Status` field (or disable the `Item closed` / `Auto-close issue` workflows in your Projects V2 settings) before reopening the issue and re-running `github plan`.

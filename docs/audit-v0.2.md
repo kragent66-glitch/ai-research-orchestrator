@@ -18,7 +18,7 @@ Scope: public repository only; v0.2 development head db6912b and released main 9
 - [x] Independent audit PR #6 verified and merged into `feature/github-sync-v0.2`.
 - [x] Live synthetic Issues and ProjectV2 test in separately authorized disposable destinations; verified dry run, apply, re-plan, manual conflicts, legacy adoption, pending recovery, and local OS lock ([LIVE_INTEGRATION_EVIDENCE.md](audit-v0.2-independent/LIVE_INTEGRATION_EVIDENCE.md)).
 - [x] GitHub `pypi` environment protections verified (`required_reviewers: [mahsagoli91]`, branch restriction `main`); PyPI-side Trusted Publisher tuple remains owner-confirmed on PyPI.
-- [ ] Review release artifacts at the merged `main` commit and tag `v0.2.0a1`.
+- [ ] Review release artifacts at the merged `main` commit and tag `v0.2.0` (`v0.2.0a1` preserved as unpublished historical checkpoint).
 - [ ] Owner triggers `Publish to PyPI` and verifies published pre-release in a clean environment.
 
 Residual limitations: no two-way synchronization, no encrypted/authenticated ledger, no transactional remote writes, no guarantee against hostile local processes, no proof automation, and no production integration test. Do not use private research workspaces for live tests until the owner separately authorizes that use.

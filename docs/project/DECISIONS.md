@@ -22,4 +22,8 @@
 
 6. **Preserve fail-closed read-after-write semantics after live GitHub test**
    - *Context:* Live integration testing on 2026-12-06 observed GitHub REST `/issues` and GraphQL `ProjectV2.items` read-after-write lag right after `POST` / `addProjectV2ItemById`. The adapter failed closed (`New project item is not yet visible; generate a fresh plan`) and converged cleanly on the subsequent `plan` + `apply` without duplicating items.
-   - *Decision:* Keep the fail-closed non-retrying behavior in `github_sync.py` and document the observed lag and recovery behavior in `LIVE_INTEGRATION_EVIDENCE.md`.
+   - *Decision:* Keep the fail-closed non-retrying behavior in `github_sync.py` and document the observed lag and recovery behavior in `LIVE_INTEGRATION_EVIDENCE.md`, `docs/github-sync.md`, and `docs/troubleshooting.md`.
+
+7. **Promote release version to regular `0.2.0` and preserve `v0.2.0a1` as unpublished checkpoint**
+   - *Context:* All 13 audit findings are resolved, 126/126 unit tests and 7/7 hosted CI pass, live GitHub REST/GraphQL integration testing passed without software defects, clean-room packaging & `v0.1.0` compatibility passed, and `0.1.0` already established `0.x.y` versioning under `Development Status :: 3 - Alpha` without publishing an intermediate prerelease.
+   - *Decision:* Bump package version to `0.2.0`, preserve `v0.2.0a1` (`8df3c2a` -> `ce85651`) as an unpublished historical checkpoint tag, sanitize private test-resource identifiers from public records, and prepare `v0.2.0` for owner-triggered PyPI publication.
