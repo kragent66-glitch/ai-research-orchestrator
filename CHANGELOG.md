@@ -3,9 +3,15 @@
 ## 0.2.0a1 (development)
 
 - Optional one-way status export to explicitly allowed GitHub repositories and ProjectV2 boards.
-- Dry-run approval digest, conflict checks, opaque task aliases and mocked API tests.
+- Dry-run approval digest, conflict checks, opaque task aliases and mocked API/HTTP/GraphQL tests.
+- Durable local GitHub issue identity binding (`github_issues` table), explicit `github reconcile` command, pending creation tracking, and same-workspace OS locking (`github-sync.lock`).
 - No automatic issue closure, PR merges or private research text export.
-- Audit hardening: recheck local/remote status during apply; refuse unmapped project automation values; restrict export reads to ID/status; screen PyPI credentials.
+- Audit hardening (A01–A13):
+  - Pin patched `pypa/gh-action-pypi-publish` (`v1.14.3`), require reviewed commit SHA at publish dispatch, and verify distribution identities and SHA-256 checksums across build and publish jobs.
+  - Recheck local config/status and remote repository/project state during `apply`; refuse unexpected project defaults, incomplete inventories, internal visibility, redirects, and oversized responses.
+  - Protect ResearchProof ledgers with an exclusive writer lock, stale-snapshot rejection, nonportable evidence filename rejection, and physical file identity deduplication.
+  - Harden workspace initialization (`init`) to recover empty SQLite reservations, preserve existing `.gitignore` bytes while ensuring catch-all coverage before DB creation, and warn (without leaking filenames) if Git already indexes `.research/` payloads.
+  - Redact sensitive filenames in `privacy-scan`, flag SQLite companion files, and validate `weekly-report` date ranges cleanly.
 - SPDX license metadata, source distribution examples/docs, build and installed-wheel checks, and a manually triggered Trusted Publishing workflow.
 
 
