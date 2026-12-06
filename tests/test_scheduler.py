@@ -1,0 +1,552 @@
+"""Comprehensive deterministic scheduler tests covering all 16 Section-14 scenarios."""
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+import json
+from pathlib import Path
+import sqlite3
+import subprocess
+import tempfile
+import unittest
+
+from research_orchestrator.adapters import AgentRunRequest, AgentRunResult, ExecutionOutcome, SimulatedAdapter
+from research_orchestrator.cli import main as cli_main
+from research_orchestrator.policy import BillingPreflightResult, ExecutionPolicy
+from research_orchestrator.reporting import overnight_report
+from research_orchestrator.runtime_state import (
+    acquire_lease,
+    add_dependency,
+    configure_agent,
+    configure_task,
+    create_execution_run,
+    get_provider_capacity,
+    mark_quota_unavailable,
+    record_attempt_start,
+    recover_stale_state,
+)
+from research_orchestrator.scheduler import AutonomousScheduler
+from research_orchestrator.store import SCHEMA, Store
+
+
+def _init_git_repo(root: Path) -> None:
+    subprocess.run(["git", "init"], cwd=root, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+    subprocess.run(["git", "config", "user.name", "Test Researcher"], cwd=root, check=True)
+    subprocess.run(["git", "config", "user.email", "tester" + "@" + "example.invalid"], cwd=root, check=True)
+    (root / "README.md").write_text("Synthetic workspace\n", encoding="utf-8")
+    subprocess.run(["git", "add", "README.md"], cwd=root, check=True)
+    subprocess.run(["git", "commit", "-m", "initial commit"], cwd=root, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+
+
+def _seed_task(store: Store, tid: str, title: str = "Task", prompt_text: str = "Complete task deliverable.") -> None:
+    store.create(tid, title, "Pilot", f"Objective for {tid}", f"Deliver artifact for {tid}")
+    with store.transaction() as db:
+        pass
+    pfile = store.root / f".tmp-{tid}.txt"
+    pfile.write_text(prompt_text, encoding="utf-8")
+    store.prompt(tid, pfile.read_text(encoding="utf-8"), "researcher")
+    pfile.unlink()
+
+
+class SimulatedClock:
+    def __init__(self, start: datetime | None = None, *, advance: bool = True) -> None:
+        self.now = start or datetime(2026, 12, 6, 22, 0, 0, tzinfo=timezone.utc)
+        self.advance = advance
+        self.sleep_calls: list[float] = []
+
+    def __call__(self) -> datetime:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.sleep_calls.append(float(seconds))
+        if self.advance:
+            self.now += timedelta(seconds=seconds)
+
+
+class SchedulerScenarioTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        _init_git_repo(self.root)
+        self.store = Store(self.root)
+        self.store.init()
+        configure_agent(self.store, "claude", enabled=True, quota_group="qg-claude", task_preferences=["mathematical_analysis", "verification"])
+        configure_agent(self.store, "codex", enabled=True, quota_group="qg-codex", task_preferences=["software_implementation", "verification"])
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _make_scheduler(
+        self,
+        policy: ExecutionPolicy | None = None,
+        *,
+        adapters: dict[str, SimulatedAdapter],
+        clock: SimulatedClock | None = None,
+    ) -> AutonomousScheduler:
+        clk = clock or SimulatedClock()
+        return AutonomousScheduler(
+            self.store,
+            policy or ExecutionPolicy(),
+            adapter_overrides=adapters,
+            clock=clk,
+            sleep_fn=clk.sleep,
+            install_signals=False,
+        )
+
+    # 1. Successful execution + 15. Independent review failure & pass + bounded rework
+    def test_01_successful_execution_and_cross_provider_review(self):
+        _seed_task(self.store, "T1", "Retention theorem")
+        configure_task(self.store, "T1", preferred_agents=["claude"])
+
+        def claude_fn(req: AgentRunRequest) -> AgentRunResult:
+            (req.cwd / "model.txt").write_text("verified derivation\n", encoding="utf-8")
+            return AgentRunResult(
+                outcome=ExecutionOutcome.SUCCESS, exit_code=0, session_id="c-1",
+                summary="Wrote model.txt",
+                final_output='<<<ARO_CHECKPOINT_JSON>>>\n{"completed_actions":["Wrote model.txt"],"ready_for_review":true}\n<<<END_ARO_CHECKPOINT_JSON>>>',
+            )
+
+        def codex_fn(req: AgentRunRequest) -> AgentRunResult:
+            self.assertEqual(req.role, "review")
+            return AgentRunResult(
+                outcome=ExecutionOutcome.SUCCESS, exit_code=0, session_id="x-1",
+                final_output='<<<ARO_REVIEW_JSON>>>\n{"decision":"pass","note":"Independent check passed"}\n<<<END_ARO_REVIEW_JSON>>>',
+            )
+
+        sched = self._make_scheduler(
+            ExecutionPolicy(max_concurrency=1),
+            adapters={"claude": SimulatedAdapter("claude", quota_group="qg-claude", handler=claude_fn),
+                      "codex": SimulatedAdapter("codex", quota_group="qg-codex", handler=codex_fn)},
+        )
+        rep = sched.run(max_cycles=25)
+        self.assertEqual(rep["run_status"], "completed")
+        self.assertEqual(rep["tasks_completed_or_verified"], ["T1"])
+        st = {t["id"]: t for t in self.store.status()}
+        self.assertEqual(st["T1"]["status"], "review")
+        self.assertEqual(st["T1"]["review_decisions"], ["pass"])
+        # Final scientific approval remains under human control: NOT approved autonomously.
+        self.assertNotEqual(st["T1"]["status"], "approved")
+
+    # 2. Usage-limit exhaustion + automatic failover + 5. Partial outputs preserved
+    def test_02_usage_limit_failover_preserves_partial_outputs(self):
+        _seed_task(self.store, "T1", "Estimation pipeline")
+        configure_task(self.store, "T1", preferred_agents=["claude"])
+
+        def claude_hits_limit(req: AgentRunRequest) -> AgentRunResult:
+            (req.cwd / "partial_step1.py").write_text("STEP_1 = 'done'\n", encoding="utf-8")
+            return AgentRunResult(
+                outcome=ExecutionOutcome.USAGE_LIMIT, exit_code=1, session_id="c-lim",
+                reset_at="2026-12-07T03:00:00+00:00",
+                error_message="You've hit your session limit · resets 2026-12-07T03:00:00Z",
+            )
+
+        def codex_resumes_and_verifies(req: AgentRunRequest) -> AgentRunResult:
+            if req.role == "implement":
+                # Verify partial file from Claude is present in the isolated worktree!
+                self.assertTrue((req.cwd / "partial_step1.py").is_file())
+                self.assertIn("usage limit", req.prompt.casefold())
+                (req.cwd / "final_step2.py").write_text("STEP_2 = 'done'\n", encoding="utf-8")
+                return AgentRunResult(outcome=ExecutionOutcome.SUCCESS, exit_code=0, session_id="x-2", final_output="Done")
+            return AgentRunResult(
+                outcome=ExecutionOutcome.SUCCESS, exit_code=0,
+                final_output='<<<ARO_REVIEW_JSON>>>\n{"decision":"inconclusive","note":"Waiting human final check"}\n<<<END_ARO_REVIEW_JSON>>>',
+            )
+
+        clock = SimulatedClock(datetime(2026, 1, 15, 12, 0, 0, tzinfo=timezone.utc))
+        sched = self._make_scheduler(
+            ExecutionPolicy(max_concurrency=1),
+            adapters={"claude": SimulatedAdapter("claude", quota_group="qg-claude", handler=claude_hits_limit),
+                      "codex": SimulatedAdapter("codex", quota_group="qg-codex", handler=codex_resumes_and_verifies)},
+            clock=clock,
+        )
+        rep = sched.run(max_cycles=25)
+        self.assertEqual(rep["run_status"], "blocked")
+        self.assertEqual(rep["stop_reason"], "no_eligible_agent_for_pending_work")
+        self.assertEqual(clock.sleep_calls, [])
+        self.assertEqual(len(rep["usage_limit_interruptions"]), 1)
+        self.assertEqual(len(rep["agent_switches"]), 1)
+        self.assertEqual(rep["agent_switches"][0]["from"], "claude")
+        self.assertEqual(rep["agent_switches"][0]["to"], "codex")
+        self.assertIn("partial_step1.py", rep["changed_files"])
+        self.assertIn("final_step2.py", rep["changed_files"])
+
+    # 3. Abrupt process termination + 10. Stale task leases + 13. Scheduler crash recovery
+    def test_03_crash_and_stale_lease_recovery(self):
+        _seed_task(self.store, "T1", "Long proof")
+        self.store.start("T1", "claude")
+        run_id = create_execution_run(self.store, ExecutionPolicy(), None)
+        record_attempt_start(
+            self.store, attempt_id="att-dead", run_id=run_id, tid="T1", prompt_revision=1,
+            role="implement", agent="claude", quota_group="qg-claude",
+            start_commit=None, branch="aro/T1", worktree_path=str(self.root), billing_mode="subscription", log_path=None,
+        )
+        # Insert an expired lease from a nonexistent PID to simulate abrupt worker/scheduler crash.
+        acquire_lease(
+            self.store, "T1", run_id, "att-dead", "dead-worker",
+            ttl_seconds=10, worktree_path=str(self.root), branch="aro/T1",
+            now_dt=datetime(2020, 1, 1, tzinfo=timezone.utc),
+        )
+        with self.store.transaction() as db:
+            db.execute("UPDATE task_leases SET pid=? WHERE task='T1'", (999999,))
+            db.execute("UPDATE execution_runs SET pid=? WHERE id=?", (999999, run_id))
+
+        recovered = recover_stale_state(self.store)
+        self.assertTrue(any(a["type"] == "recovered_stale_lease" for a in recovered))
+        t = self.store.status()[0]
+        self.assertEqual(t["status"], "waiting")
+        self.assertIn("crash-recovery", t["next_action"].lower())
+
+        # Ensure scheduler picks it up cleanly after recovery without launching duplicates.
+        configure_agent(self.store, "verifier", enabled=True, quota_group="qg-verifier", task_preferences=["verification"])
+
+        def codex_finish(req: AgentRunRequest) -> AgentRunResult:
+            if req.role == "implement":
+                (req.cwd / "recovered.txt").write_text("ok\n", encoding="utf-8")
+                return AgentRunResult(outcome=ExecutionOutcome.SUCCESS, exit_code=0, final_output="Finished cleanly")
+            return AgentRunResult(outcome=ExecutionOutcome.SUCCESS, exit_code=0, final_output='<<<ARO_REVIEW_JSON>>>\n{"decision":"pass","note":"ok"}\n<<<END_ARO_REVIEW_JSON>>>')
+
+        sched = self._make_scheduler(
+            ExecutionPolicy(),
+            adapters={
+                "claude": SimulatedAdapter("claude", quota_group="qg-claude", handler=codex_finish),
+                "codex": SimulatedAdapter("codex", quota_group="qg-codex", handler=codex_finish),
+                "verifier": SimulatedAdapter("verifier", quota_group="qg-verifier", handler=codex_finish),
+            },
+        )
+        rep = sched.run(max_cycles=25)
+        self.assertGreaterEqual(len(rep["recovery_actions"]), 1)
+        self.assertEqual(rep["tasks_completed_or_verified"], ["T1"])
+
+    # 4. Invalid checkpoints
+    def test_04_invalid_checkpoint_does_not_promote_to_review(self):
+        _seed_task(self.store, "T1", "Bad checkpoint task")
+        configure_task(self.store, "T1", max_attempts=1)
+
+        def bad_cp(req: AgentRunRequest) -> AgentRunResult:
+            (req.cwd / "out.txt").write_text("data\n", encoding="utf-8")
+            return AgentRunResult(
+                outcome=ExecutionOutcome.SUCCESS, exit_code=0,
+                final_output="<<<ARO_CHECKPOINT_JSON>>>\n{not_valid_json}\n<<<END_ARO_CHECKPOINT_JSON>>>",
+            )
+
+        sched = self._make_scheduler(
+            ExecutionPolicy(max_attempts_per_task=1),
+            adapters={"claude": SimulatedAdapter("claude", quota_group="qg-claude", handler=bad_cp),
+                      "codex": SimulatedAdapter("codex", quota_group="qg-codex", handler=bad_cp)},
+        )
+        rep = sched.run(max_cycles=25)
+        self.assertEqual(self.store.status()[0]["status"], "waiting")
+        self.assertEqual(rep["failed_attempts"][0]["outcome"], "invalid_checkpoint")
+
+    # 6. Temporary network failure & 7. Authentication failure & 9. Paid fallback refusal
+    def test_06_07_09_network_auth_and_paid_fallback_refusal(self):
+        _seed_task(self.store, "T1", "Resilience test")
+        configure_task(self.store, "T1", preferred_agents=["claude"])
+
+        claude_sim = SimulatedAdapter(
+            "claude", quota_group="qg-claude",
+            handler=lambda req: AgentRunResult(outcome=ExecutionOutcome.NETWORK_UNAVAILABLE, exit_code=1, error_message="ECONNRESET"),
+        )
+        codex_paid_blocked = SimulatedAdapter(
+            "codex", quota_group="qg-codex",
+            preflight_handler=lambda pol: BillingPreflightResult(
+                eligible=False, billing_mode="api_metered", confidence="high",
+                reason="OPENAI_API_KEY set; refused under subscription-only policy",
+            ),
+        )
+        # Verify dry-run blocks paid fallback and identifies preflight rejection.
+        sched = self._make_scheduler(
+            ExecutionPolicy(subscription_only=True),
+            adapters={"claude": claude_sim, "codex": codex_paid_blocked},
+        )
+        dry = sched.dry_run()
+        self.assertIn("codex", dry["blocked_agents"])
+        self.assertEqual(dry["blocked_agents"]["codex"]["reason"], "preflight_rejected")
+
+        # Now run: claude hits NETWORK_UNAVAILABLE -> cooldown, while codex is blocked for paid API.
+        rep = sched.run(max_cycles=1)
+        self.assertEqual(rep["failed_attempts"][0]["outcome"], "network_unavailable")
+
+        # Test AUTH_REQUIRED marks quota group auth_required (non-expiring until re-authenticated).
+        _seed_task(self.store, "T2", "Auth check")
+        sched2 = self._make_scheduler(
+            ExecutionPolicy(subscription_only=True, max_wait_cycles=1),
+            adapters={
+                "claude": SimulatedAdapter("claude", quota_group="qg-claude", handler=lambda req: AgentRunResult(outcome=ExecutionOutcome.AUTH_REQUIRED, exit_code=1, error_message="401 unauthorized")),
+                "codex": codex_paid_blocked,
+            },
+        )
+        # Reset T1 cooldown from earlier subtest cleanly.
+        with self.store.transaction() as db:
+            db.execute("UPDATE provider_capacity SET status='available', unavailable_until=NULL")
+        sched2.run(max_cycles=5)
+        cap = get_provider_capacity(self.store)
+        self.assertEqual(cap["qg-claude"]["status"], "auth_required")
+
+    # 8. Shared provider quotas
+    def test_08_shared_quota_group_cools_down_all_siblings(self):
+        configure_agent(self.store, "antigravity", enabled=True, quota_group="qg-shared-google")
+        configure_agent(self.store, "gemini", enabled=True, quota_group="qg-shared-google")
+        _seed_task(self.store, "T1", "Shared quota task")
+        configure_task(self.store, "T1", preferred_agents=["antigravity"])
+
+        clock = SimulatedClock(datetime(2026, 1, 15, 12, 0, 0, tzinfo=timezone.utc))
+        sched = AutonomousScheduler(
+            self.store,
+            ExecutionPolicy(allowed_agents=("antigravity", "gemini", "codex"), max_wait_cycles=0),
+            adapter_overrides={
+                "antigravity": SimulatedAdapter(
+                    "antigravity", quota_group="qg-shared-google",
+                    handler=lambda req: AgentRunResult(outcome=ExecutionOutcome.USAGE_LIMIT, exit_code=1, error_message="quota exceeded"),
+                ),
+                "gemini": SimulatedAdapter("gemini", quota_group="qg-shared-google"),
+                "codex": SimulatedAdapter(
+                    "codex", quota_group="qg-codex",
+                    handler=lambda req: AgentRunResult(outcome=ExecutionOutcome.SUCCESS, exit_code=0, final_output="done")
+                    if req.role == "implement"
+                    else AgentRunResult(outcome=ExecutionOutcome.SUCCESS, exit_code=0, final_output='<<<ARO_REVIEW_JSON>>>\n{"decision":"pass","note":"verified"}\n<<<END_ARO_REVIEW_JSON>>>'),
+                ),
+            },
+            clock=clock,
+            sleep_fn=clock.sleep,
+            install_signals=False,
+        )
+        rep = sched.run(max_cycles=25)
+        # Because antigravity and gemini share `qg-shared-google`, gemini is skipped cleanly and codex takes over!
+        self.assertEqual(rep["agent_switches"], [{"task": "T1", "from": "antigravity", "to": "codex", "attempt_id": rep["agent_switches"][0]["attempt_id"]}])
+        cap = get_provider_capacity(self.store, now_dt=clock())
+        self.assertEqual(cap["qg-shared-google"]["status"], "cooldown")
+
+    # 11. Concurrent workers & 12. Conflicting file modifications
+    def test_11_12_parallel_worktrees_and_conflict_detection(self):
+        _seed_task(self.store, "T1", "Parallel proof 1")
+        _seed_task(self.store, "T2", "Parallel manuscript 2")
+
+        def shared_conflict_writer(req: AgentRunRequest) -> AgentRunResult:
+            if req.role == "implement":
+                # Both tasks edit the same file `shared_proof.tex` on independent branches!
+                (req.cwd / "shared_proof.tex").write_text(f"Version by {req.task_id}\n", encoding="utf-8")
+                return AgentRunResult(outcome=ExecutionOutcome.SUCCESS, exit_code=0, final_output="Wrote proof")
+            return AgentRunResult(outcome=ExecutionOutcome.SUCCESS, exit_code=0, final_output='<<<ARO_REVIEW_JSON>>>\n{"decision":"pass","note":"ok"}\n<<<END_ARO_REVIEW_JSON>>>')
+
+        sched = self._make_scheduler(
+            ExecutionPolicy(max_concurrency=2, workspace_isolation="worktree"),
+            adapters={
+                "claude": SimulatedAdapter("claude", quota_group="qg-claude", handler=shared_conflict_writer),
+                "codex": SimulatedAdapter("codex", quota_group="qg-codex", handler=shared_conflict_writer),
+            },
+        )
+        rep = sched.run(max_cycles=25)
+        # At least one branch flags conflict against peer branch without overwriting either!
+        self.assertTrue(rep["outstanding_conflicts"] or rep["tasks_requiring_human_decision"])
+        # Primary branch remains untouched!
+        self.assertFalse((self.root / "shared_proof.tex").exists())
+
+    # 14. Capacity recovery + 16. All agents unavailable waiting state
+    def test_14_16_all_agents_unavailable_waits_and_recovers(self):
+        _seed_task(self.store, "T1", "Wait and recover")
+        clock = SimulatedClock(datetime(2026, 1, 15, 12, 0, 0, tzinfo=timezone.utc))
+        # Pre-populate both quota groups in cooldown until 5 minutes from now.
+        mark_quota_unavailable(
+            self.store, "qg-claude", "limit",
+            unavailable_until=(clock() + timedelta(minutes=5)).isoformat(),
+            error_class="usage_limit", now_dt=clock(),
+        )
+        mark_quota_unavailable(
+            self.store, "qg-codex", "limit",
+            unavailable_until=(clock() + timedelta(minutes=5)).isoformat(),
+            error_class="usage_limit", now_dt=clock(),
+        )
+
+        # Case A: Window too short (1 minute < 5 minutes) -> exits cleanly in waiting_capacity without tight polling.
+        sched_short = AutonomousScheduler(
+            self.store,
+            ExecutionPolicy(max_wait_cycles=3),
+            adapter_overrides={"claude": SimulatedAdapter("claude", quota_group="qg-claude"),
+                               "codex": SimulatedAdapter("codex", quota_group="qg-codex")},
+            clock=clock, sleep_fn=clock.sleep, install_signals=False,
+        )
+        rep_short = sched_short.run(max_hours=1 / 60)
+        self.assertEqual(rep_short["run_status"], "waiting_capacity")
+
+        # Case B: Longer window (1 hour) -> sleeps cleanly until cooldown expires, recovers capacity, and completes!
+        def ok_impl(req: AgentRunRequest) -> AgentRunResult:
+            if req.role == "implement":
+                (req.cwd / "after_cooldown.txt").write_text("recovered\n", encoding="utf-8")
+                return AgentRunResult(outcome=ExecutionOutcome.SUCCESS, exit_code=0, final_output="done")
+            return AgentRunResult(outcome=ExecutionOutcome.SUCCESS, exit_code=0, final_output='<<<ARO_REVIEW_JSON>>>\n{"decision":"pass","note":"ok"}\n<<<END_ARO_REVIEW_JSON>>>')
+
+        sched_long = AutonomousScheduler(
+            self.store,
+            ExecutionPolicy(max_wait_cycles=5),
+            adapter_overrides={"claude": SimulatedAdapter("claude", quota_group="qg-claude", handler=ok_impl),
+                               "codex": SimulatedAdapter("codex", quota_group="qg-codex", handler=ok_impl)},
+            clock=clock, sleep_fn=clock.sleep, install_signals=False,
+        )
+        rep_long = sched_long.run(max_hours=1.0)
+        self.assertEqual(rep_long["run_status"], "completed")
+        self.assertEqual(rep_long["tasks_completed_or_verified"], ["T1"])
+
+    # 15. Independent review failure -> bounded rework loop
+    def test_15_review_fail_triggers_bounded_rework_and_passes(self):
+        _seed_task(self.store, "T1", "Derivation needing revision")
+        configure_task(self.store, "T1", preferred_agents=["claude"], max_review_cycles=2)
+        calls = {"impl": 0, "rev": 0}
+
+        def claude_impl(req: AgentRunRequest) -> AgentRunResult:
+            calls["impl"] += 1
+            (req.cwd / "derivation.txt").write_text(f"attempt {calls['impl']}\n", encoding="utf-8")
+            return AgentRunResult(outcome=ExecutionOutcome.SUCCESS, exit_code=0, final_output=f"Attempt {calls['impl']}")
+
+        def codex_rev(req: AgentRunRequest) -> AgentRunResult:
+            calls["rev"] += 1
+            if calls["rev"] == 1:
+                return AgentRunResult(outcome=ExecutionOutcome.SUCCESS, exit_code=0, final_output='<<<ARO_REVIEW_JSON>>>\n{"decision":"fail","note":"Missing boundary condition check"}\n<<<END_ARO_REVIEW_JSON>>>')
+            return AgentRunResult(outcome=ExecutionOutcome.SUCCESS, exit_code=0, final_output='<<<ARO_REVIEW_JSON>>>\n{"decision":"pass","note":"Boundary condition verified"}\n<<<END_ARO_REVIEW_JSON>>>')
+
+        sched = self._make_scheduler(
+            ExecutionPolicy(max_review_cycles=2),
+            adapters={"claude": SimulatedAdapter("claude", quota_group="qg-claude", handler=claude_impl),
+                      "codex": SimulatedAdapter("codex", quota_group="qg-codex", handler=codex_rev)},
+        )
+        rep = sched.run(max_cycles=25)
+        self.assertEqual(calls["impl"], 2)
+        self.assertEqual(calls["rev"], 2)
+        self.assertEqual(rep["tasks_completed_or_verified"], ["T1"])
+
+    def test_dependency_dag_and_backward_compatibility_with_v010_workspace(self):
+        with tempfile.TemporaryDirectory() as v1_tmp:
+            v1_root = Path(v1_tmp)
+            db_dir = v1_root / ".research"
+            db_dir.mkdir()
+            db_path = db_dir / "state.sqlite3"
+            conn = sqlite3.connect(db_path)
+            try:
+                conn.executescript(SCHEMA)
+                conn.execute(
+                    "INSERT INTO tasks VALUES('V1','Legacy Task','Proj','Obj','Acc',NULL,'ready',1,NULL,NULL,'2026-01-01T00:00:00+00:00')"
+                )
+                conn.execute("INSERT INTO prompts VALUES('V1',1,'Legacy prompt','author','2026-01-01T00:00:00+00:00')")
+                conn.commit()
+            finally:
+                conn.close()
+            v1_store = Store(v1_root)
+            self.assertEqual(v1_store.status()[0]["id"], "V1")
+            # Running scheduler queue/report upgrades additively without breaking user_version=1.
+            rep = overnight_report(v1_store)
+            self.assertEqual(rep["tasks_awaiting_review"], [])
+            conn = sqlite3.connect(db_path)
+            try:
+                self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 1)
+            finally:
+                conn.close()
+
+        # CLI commands & DAG cycle rejection check
+        _seed_task(self.store, "A", "First")
+        _seed_task(self.store, "B", "Second")
+        self.assertEqual(cli_main(["--root", str(self.root), "task", "depend", "B", "--on", "A"]), 0)
+        # Adding A -> B creates cycle -> CLI returns exit 2
+        self.assertEqual(cli_main(["--root", str(self.root), "task", "depend", "A", "--on", "B"]), 2)
+        self.assertEqual(cli_main(["--root", str(self.root), "agents", "list"]), 0)
+        self.assertEqual(cli_main(["--root", str(self.root), "queue"]), 0)
+        self.assertEqual(cli_main(["--root", str(self.root), "run", "--dry-run", "--format", "json"]), 0)
+        self.assertEqual(cli_main(["--root", str(self.root), "run-status"]), 0)
+        self.assertEqual(cli_main(["--root", str(self.root), "pause"]), 0)
+        self.assertEqual(cli_main(["--root", str(self.root), "resume-run"]), 0)
+        self.assertEqual(cli_main(["--root", str(self.root), "stop"]), 0)
+        self.assertEqual(cli_main(["--root", str(self.root), "overnight-report"]), 0)
+
+    def test_regression_futile_cooldown_wait_and_frozen_clock_guard(self):
+        # Regression 1: Task already in review with all cooled-down agents in handoffs -> zero sleep.
+        _seed_task(self.store, "T1", "Already touched by cooled agent")
+        self.store.start("T1", "claude")
+        self.store.handoff(
+            "T1",
+            {
+                "agent": "claude",
+                "status": "waiting",
+                "prompt_revision": 1,
+                "last_action": "hit limit",
+                "remaining_work": "finish",
+                "continuation_prompt": "resume",
+                "expected_deliverables": "done",
+                "next_action": "resume",
+                "blocker": "usage limit",
+            },
+        )
+        self.store.start("T1", "codex")
+        self.store.handoff(
+            "T1",
+            {
+                "agent": "codex",
+                "status": "review",
+                "prompt_revision": 1,
+                "last_action": "finished",
+                "remaining_work": "verify",
+                "continuation_prompt": "verify",
+                "expected_deliverables": "done",
+                "next_action": "verify",
+                "uncommitted_changes": "none",
+            },
+        )
+        clock1 = SimulatedClock()
+        mark_quota_unavailable(
+            self.store, "qg-claude", "limit",
+            unavailable_until=(clock1() + timedelta(hours=5)).isoformat(),
+            error_class="usage_limit", now_dt=clock1(),
+        )
+        sched1 = self._make_scheduler(
+            ExecutionPolicy(max_wait_cycles=5),
+            adapters={
+                "claude": SimulatedAdapter("claude", quota_group="qg-claude"),
+                "codex": SimulatedAdapter("codex", quota_group="qg-codex"),
+            },
+            clock=clock1,
+        )
+        rep1 = sched1.run(max_cycles=10)
+        self.assertEqual(rep1["run_status"], "blocked")
+        self.assertEqual(rep1["stop_reason"], "no_eligible_agent_for_pending_work")
+        self.assertEqual(clock1.sleep_calls, [])
+
+        # Regression 2: Ready task waiting on cooldown with frozen clock exits cleanly after 1 sleep check.
+        _seed_task(self.store, "T2", "Ready task with frozen clock")
+        frozen = SimulatedClock(advance=False)
+        for qg in ("qg-claude", "qg-codex"):
+            mark_quota_unavailable(
+                self.store, qg, "limit",
+                unavailable_until=(frozen() + timedelta(minutes=10)).isoformat(),
+                error_class="usage_limit", now_dt=frozen(),
+            )
+        sched2 = self._make_scheduler(
+            ExecutionPolicy(max_wait_cycles=10),
+            adapters={
+                "claude": SimulatedAdapter("claude", quota_group="qg-claude"),
+                "codex": SimulatedAdapter("codex", quota_group="qg-codex"),
+            },
+            clock=frozen,
+        )
+        rep2 = sched2.run(max_cycles=10)
+        self.assertEqual(rep2["run_status"], "waiting_capacity")
+        self.assertEqual(rep2["stop_reason"], "clock_not_advancing_during_wait")
+        self.assertEqual(len(frozen.sleep_calls), 1)
+
+    def test_nursing_pilot_demo_runs(self):
+        import importlib.util
+        pilot_path = Path(__file__).resolve().parents[1] / "examples" / "nursing_pilot_demo.py"
+        spec = importlib.util.spec_from_file_location("nursing_pilot_demo", pilot_path)
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        rep = mod.run_pilot()
+        self.assertEqual(rep["run_status"], "completed")
+        self.assertEqual(
+            sorted(rep["tasks_completed_or_verified"]),
+            ["NURS-LIT", "NURS-MODEL", "NURS-POLICY", "NURS-SIM"],
+        )
+        self.assertEqual(len(rep["agent_switches"]), 1)
+        self.assertEqual(rep["agent_switches"][0]["task"], "NURS-MODEL")
+        self.assertIn("claims.json", rep["changed_files"])
+        self.assertIn("results/sensitivity_summary.csv", rep["changed_files"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,1218 @@
+"""Agent adapters, preflight billing verification, streaming runner, and classifiers."""
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from enum import Enum
+import json
+import os
+from pathlib import Path
+import queue
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import threading
+import time
+from typing import Any, Callable, Mapping
+
+from .policy import BillingPreflightResult, ExecutionPolicy, detect_conflicting_env, redact_sensitive
+from .store import ResearchError
+
+
+class ExecutionOutcome(str, Enum):
+    SUCCESS = "success"
+    USAGE_LIMIT = "usage_limit"
+    TEMP_SERVICE_ERROR = "temp_service_error"
+    AUTH_REQUIRED = "auth_required"
+    PERMISSION_REQUIRED = "permission_required"
+    NETWORK_UNAVAILABLE = "network_unavailable"
+    TIMEOUT = "timeout"
+    INVALID_TASK = "invalid_task"
+    SPEND_AUTH_REQUIRED = "spend_auth_required"
+    UNKNOWN_FAILURE = "unknown_failure"
+
+
+@dataclass(frozen=True)
+class AdapterAvailability:
+    name: str
+    adapter: str
+    installed: bool
+    binary_path: str | None
+    version: str | None
+    enabled_by_default: bool
+    quota_group: str
+    reason: str = ""
+    docs_notes: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "adapter": self.adapter,
+            "installed": self.installed,
+            "binary_path": redact_sensitive(self.binary_path) if self.binary_path else None,
+            "version": self.version,
+            "enabled_by_default": self.enabled_by_default,
+            "quota_group": self.quota_group,
+            "reason": redact_sensitive(self.reason),
+            "docs_notes": list(self.docs_notes),
+        }
+
+
+@dataclass(frozen=True)
+class AgentRunRequest:
+    attempt_id: str
+    task_id: str
+    prompt: str
+    cwd: Path
+    role: str  # "implement" | "review"
+    session_id: str | None = None
+    model: str | None = None
+    timeout_seconds: int = 1800
+    log_path: Path | None = None
+    policy: ExecutionPolicy = field(default_factory=ExecutionPolicy)
+
+
+@dataclass
+class AgentRunResult:
+    outcome: ExecutionOutcome
+    exit_code: int | None
+    session_id: str | None = None
+    summary: str = ""
+    final_output: str = ""
+    reset_at: str | None = None
+    error_message: str = ""
+    billing_mode: str = "subscription"
+    estimated_additional_spend_usd: float = 0.0
+    duration_seconds: float = 0.0
+    events_count: int = 0
+    command_redacted: str = ""
+    log_path: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "outcome": self.outcome.value,
+            "exit_code": self.exit_code,
+            "session_id": self.session_id,
+            "summary": redact_sensitive(self.summary),
+            "final_output": redact_sensitive(self.final_output),
+            "reset_at": self.reset_at,
+            "error_message": redact_sensitive(self.error_message),
+            "billing_mode": self.billing_mode,
+            "estimated_additional_spend_usd": self.estimated_additional_spend_usd,
+            "duration_seconds": self.duration_seconds,
+            "events_count": self.events_count,
+            "command_redacted": self.command_redacted,
+            "log_path": redact_sensitive(self.log_path) if self.log_path else None,
+        }
+
+
+_ISO_RE = re.compile(r"\b(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2}))\b")
+_RETRY_AFTER_SECS_RE = re.compile(r"(?i)\bretry[- ]after\s*[:=]?\s*(\d+)\s*(?:s|sec|secs|second|seconds)?\b")
+_REL_HMS_RE = re.compile(
+    r"(?i)(?:resets?\s+in|try\s+again\s+in|retry\s+in|available\s+in)\s+"
+    r"(?:(\d+)\s*(?:hours?|hrs?|h))?\s*(?:(\d+)\s*(?:minutes?|mins?|m))?\s*(?:(\d+)\s*(?:seconds?|secs?|s))?"
+)
+_UTC_TIME_RE = re.compile(r"(?i)(?:resets?(?:\s+at)?)\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\s*\(?\s*utc\s*\)?")
+
+
+def parse_reset_time(text: str | None, now_dt: datetime | None = None) -> str | None:
+    """Conservatively parse an unambiguous reset timestamp from provider output."""
+    if not text:
+        return None
+    ref = (now_dt or datetime.now(timezone.utc)).astimezone(timezone.utc)
+
+    iso_match = _ISO_RE.search(text)
+    if iso_match:
+        try:
+            dt = datetime.fromisoformat(iso_match.group(1).replace("Z", "+00:00"))
+            return dt.astimezone(timezone.utc).isoformat(timespec="seconds")
+        except ValueError:
+            pass
+
+    ra_match = _RETRY_AFTER_SECS_RE.search(text)
+    if ra_match:
+        secs = int(ra_match.group(1))
+        if secs > 0:
+            return (ref + timedelta(seconds=secs)).isoformat(timespec="seconds")
+
+    rel_match = _REL_HMS_RE.search(text)
+    if rel_match and any(rel_match.groups()):
+        hours = int(rel_match.group(1) or 0)
+        mins = int(rel_match.group(2) or 0)
+        secs = int(rel_match.group(3) or 0)
+        total = hours * 3600 + mins * 60 + secs
+        if total > 0:
+            return (ref + timedelta(seconds=total)).isoformat(timespec="seconds")
+
+    utc_match = _UTC_TIME_RE.search(text)
+    if utc_match:
+        hour = int(utc_match.group(1))
+        minute = int(utc_match.group(2) or 0)
+        ampm = (utc_match.group(3) or "").casefold()
+        if ampm == "pm" and hour < 12:
+            hour += 12
+        elif ampm == "am" and hour == 12:
+            hour = 0
+        if 0 <= hour <= 23 and 0 <= minute <= 59:
+            candidate = ref.replace(hour=hour, minute=minute, second=0, microsecond=0)
+            if candidate <= ref:
+                candidate += timedelta(days=1)
+            return candidate.isoformat(timespec="seconds")
+
+    return None
+
+
+def _extract_error_blobs(events: list[dict[str, Any]]) -> tuple[bool, list[str]]:
+    has_error_event = False
+    blobs: list[str] = []
+    for ev in events:
+        if not isinstance(ev, dict):
+            continue
+        ev_type = str(ev.get("type", "")).casefold()
+        status = str(ev.get("status", "")).casefold()
+        is_err = bool(ev.get("is_error"))
+        err_obj = ev.get("error")
+        if ev_type in ("error", "turn.failed") or status == "error" or is_err:
+            # Codex stream emits transient `"Reconnecting... 1/5"` under type=error before recovery.
+            msg_candidate = ""
+            if isinstance(err_obj, dict):
+                msg_candidate = f"{err_obj.get('code', '')} {err_obj.get('type', '')} {err_obj.get('message', '')}"
+            elif isinstance(err_obj, str):
+                msg_candidate = err_obj
+            else:
+                msg_candidate = str(ev.get("message", ""))
+            if ev_type == "error" and "reconnecting" in msg_candidate.casefold():
+                continue
+            has_error_event = True
+            if msg_candidate.strip():
+                blobs.append(msg_candidate.strip())
+        elif isinstance(err_obj, (dict, str)) and err_obj:
+            blobs.append(json.dumps(err_obj, ensure_ascii=False) if isinstance(err_obj, dict) else str(err_obj))
+    return has_error_event, blobs
+
+
+def classify_output(
+    *,
+    provider: str,
+    exit_code: int | None,
+    stdout: str,
+    stderr: str,
+    events: list[dict[str, Any]] | None = None,
+    timed_out: bool = False,
+) -> ExecutionOutcome:
+    """Conservatively classify agent execution outcomes without over-attributing usage limits."""
+    if timed_out:
+        return ExecutionOutcome.TIMEOUT
+
+    ev_list = events or []
+    has_error_event, err_blobs = _extract_error_blobs(ev_list)
+    combined = "\n".join(x for x in (stdout, stderr, *err_blobs) if x).casefold()
+
+    # Successful completion requires exit_code == 0 and no terminal JSON error event.
+    if exit_code == 0 and not has_error_event:
+        return ExecutionOutcome.SUCCESS
+
+    # Provider-specific explicit exit codes (Gemini CLI documented exit codes).
+    if provider == "gemini":
+        if exit_code == 42:
+            return ExecutionOutcome.INVALID_TASK
+        if exit_code == 53:
+            return ExecutionOutcome.USAGE_LIMIT
+
+    # Spend / paid credit exhaustion patterns (do not fall back to paid credits).
+    spend_patterns = (
+        "insufficient_quota",
+        "credit_balance_exhausted",
+        "credit balance",
+        "billing hard limit",
+        "spending limit",
+        "extra usage",
+        "paid credits required",
+        "budget exceeded",
+        "payment required",
+        "402",
+    )
+    if any(p in combined for p in spend_patterns):
+        return ExecutionOutcome.SPEND_AUTH_REQUIRED
+
+    # Subscription usage / rate limit patterns.
+    limit_patterns = (
+        "rate_limit_error",
+        "rate_limit_exceeded",
+        "plan_limit_reached",
+        "organization_usage_limit_exceeded",
+        "usage limit",
+        "session limit",
+        "weekly limit",
+        "daily limit",
+        "you've hit your",
+        "hit your limit",
+        "limit reached",
+        "quota exceeded",
+        "resource_exhausted",
+        "too many requests",
+        "requests per minute",
+        "tokens per minute",
+    )
+    if any(p in combined for p in limit_patterns) or (
+        re.search(r"\b429\b", combined) and any(k in combined for k in ("rate", "limit", "quota", "retry"))
+    ):
+        return ExecutionOutcome.USAGE_LIMIT
+
+    # Auth required patterns.
+    auth_patterns = (
+        "not logged in",
+        "please login",
+        "log in",
+        "login required",
+        "authentication required",
+        "authentication failed",
+        "invalid_api_key",
+        "invalid api key",
+        "unauthorized",
+        "token expired",
+        "re-authenticate",
+        "401",
+    )
+    if any(p in combined for p in auth_patterns):
+        return ExecutionOutcome.AUTH_REQUIRED
+
+    # Permission / sandbox refusal patterns.
+    perm_patterns = (
+        "permission required",
+        "permission denied",
+        "approval required",
+        "would require approval",
+        "blocked by sandbox",
+        "read-only file system",
+        "operation not permitted",
+        "cannot execute in plan mode",
+    )
+    if any(p in combined for p in perm_patterns):
+        return ExecutionOutcome.PERMISSION_REQUIRED
+
+    # Network failure patterns.
+    net_patterns = (
+        "connection refused",
+        "connection reset",
+        "econnreset",
+        "enotfound",
+        "temporary failure in name resolution",
+        "could not resolve host",
+        "network is unreachable",
+        "tls handshake timeout",
+        "socket hang up",
+        "dns error",
+    )
+    if any(p in combined for p in net_patterns):
+        return ExecutionOutcome.NETWORK_UNAVAILABLE
+
+    # Temporary upstream outage / overload patterns.
+    temp_patterns = (
+        "overloaded_error",
+        "server overloaded",
+        "service unavailable",
+        "bad gateway",
+        "gateway timeout",
+        "internal server error",
+        "upstream error",
+        "temporarily unavailable",
+    )
+    if any(p in combined for p in temp_patterns) or any(
+        re.search(rf"\b{code}\b", combined) for code in ("502", "503", "504", "529")
+    ):
+        return ExecutionOutcome.TEMP_SERVICE_ERROR
+
+    # Invalid task / bad inputs.
+    invalid_patterns = (
+        "fatalinputerror",
+        "invalid prompt",
+        "prompt is empty",
+        "unknown option",
+        "unrecognized option",
+        "invalid model",
+        "invalid argument",
+    )
+    if any(p in combined for p in invalid_patterns):
+        return ExecutionOutcome.INVALID_TASK
+
+    return ExecutionOutcome.UNKNOWN_FAILURE
+
+
+def _kill_process_tree(proc: subprocess.Popen[str]) -> None:
+    if proc.poll() is not None:
+        return
+    if os.name == "nt":
+        try:
+            proc.terminate()
+            proc.wait(timeout=3)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        return
+    try:
+        pgid = os.getpgid(proc.pid)
+    except OSError:
+        pgid = None
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            if pgid is not None:
+                os.killpg(pgid, sig)
+            else:
+                proc.send_signal(sig)
+            proc.wait(timeout=3 if sig == signal.SIGTERM else 2)
+            return
+        except subprocess.TimeoutExpired:
+            continue
+        except OSError:
+            return
+
+
+def _extract_session_id_from_event(ev: dict[str, Any]) -> str | None:
+    for key in ("session_id", "sessionId", "thread_id", "threadId", "conversation_id", "conversationId"):
+        val = ev.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    thread = ev.get("thread")
+    if isinstance(thread, dict):
+        val = thread.get("id")
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return None
+
+
+def _extract_text_from_event(ev: dict[str, Any]) -> str | None:
+    # Claude stream-json result / assistant message formats
+    ev_type = ev.get("type")
+    if ev_type == "result" and isinstance(ev.get("result"), str):
+        return ev["result"]
+    msg = ev.get("message")
+    if isinstance(msg, dict) and isinstance(msg.get("content"), list):
+        parts = [c.get("text", "") for c in msg["content"] if isinstance(c, dict) and c.get("type") == "text"]
+        text = "\n".join(p for p in parts if p)
+        if text:
+            return text
+    # Codex JSONL item.completed event
+    if ev_type == "item.completed" and isinstance(ev.get("item"), dict):
+        item = ev["item"]
+        if isinstance(item.get("text"), str) and item["text"].strip():
+            return item["text"]
+    if isinstance(ev.get("response"), str) and ev["response"].strip():
+        return ev["response"]
+    if isinstance(ev.get("text"), str) and ev["text"].strip():
+        return ev["text"]
+    return None
+
+
+def run_streaming_subprocess(
+    cmd: list[str],
+    *,
+    cwd: Path,
+    stdin_text: str | None,
+    timeout_seconds: int,
+    log_path: Path | None,
+    cancel_event: threading.Event | None = None,
+    on_event: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
+    """Execute subprocess in an isolated process group, streaming lines safely."""
+    start = time.monotonic()
+    kwargs: dict[str, Any] = {
+        "cwd": str(cwd),
+        "stdin": subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "bufsize": 1,
+    }
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    else:
+        kwargs["start_new_session"] = True
+
+    proc = subprocess.Popen(cmd, **kwargs)
+    if stdin_text is not None and proc.stdin is not None:
+        try:
+            proc.stdin.write(stdin_text)
+        except BrokenPipeError:
+            pass
+        finally:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+
+    q: "queue.Queue[tuple[str, str | None]]" = queue.Queue()
+
+    def _pump(stream: Any, kind: str) -> None:
+        try:
+            for line in iter(stream.readline, ""):
+                q.put((kind, line))
+        finally:
+            q.put((kind, None))
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+    t_out = threading.Thread(target=_pump, args=(proc.stdout, "stdout"), daemon=True)
+    t_err = threading.Thread(target=_pump, args=(proc.stderr, "stderr"), daemon=True)
+    t_out.start()
+    t_err.start()
+
+    log_file = None
+    if log_path is not None:
+        log_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        fd = os.open(log_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+        log_file = os.fdopen(fd, "w", encoding="utf-8")
+
+    stdout_lines: list[str] = []
+    stderr_lines: list[str] = []
+    events: list[dict[str, Any]] = []
+    text_chunks: list[str] = []
+    session_id: str | None = None
+    eof_count = 0
+    timed_out = False
+    cancelled = False
+
+    try:
+        while eof_count < 2:
+            if cancel_event is not None and cancel_event.is_set() and not cancelled:
+                cancelled = True
+                _kill_process_tree(proc)
+            elapsed = time.monotonic() - start
+            if elapsed >= timeout_seconds and not timed_out:
+                timed_out = True
+                _kill_process_tree(proc)
+            try:
+                kind, line = q.get(timeout=0.1)
+            except queue.Empty:
+                if proc.poll() is not None and not t_out.is_alive() and not t_err.is_alive():
+                    break
+                continue
+            if line is None:
+                eof_count += 1
+                continue
+            if log_file is not None:
+                log_file.write(f"[{kind}] {redact_sensitive(line)}")
+                log_file.flush()
+            if kind == "stdout":
+                stdout_lines.append(line)
+                stripped = line.strip()
+                if stripped.startswith("{") and stripped.endswith("}"):
+                    try:
+                        ev = json.loads(stripped)
+                        if isinstance(ev, dict):
+                            events.append(ev)
+                            sid = _extract_session_id_from_event(ev)
+                            if sid:
+                                session_id = sid
+                            txt = _extract_text_from_event(ev)
+                            if txt:
+                                text_chunks.append(txt)
+                            if on_event is not None:
+                                on_event(ev)
+                    except json.JSONDecodeError:
+                        pass
+            else:
+                stderr_lines.append(line)
+    finally:
+        if log_file is not None:
+            log_file.close()
+
+    exit_code = proc.wait()
+    t_out.join(timeout=2)
+    t_err.join(timeout=2)
+    duration = time.monotonic() - start
+    stdout_text = "".join(stdout_lines)
+    stderr_text = "".join(stderr_lines)
+    final_output = text_chunks[-1] if text_chunks else stdout_text.strip()
+    return {
+        "exit_code": exit_code,
+        "stdout": stdout_text,
+        "stderr": stderr_text,
+        "events": events,
+        "session_id": session_id,
+        "final_output": final_output,
+        "duration_seconds": duration,
+        "timed_out": timed_out,
+        "cancelled": cancelled,
+    }
+
+
+def _find_binary(name: str, extra_paths: tuple[Path, ...] = ()) -> str | None:
+    found = shutil.which(name)
+    if found:
+        return found
+    for candidate in extra_paths:
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return None
+
+
+def _run_probe(cmd: list[str], timeout: int = 8) -> tuple[int, str, str]:
+    try:
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=timeout, check=False)
+        return res.returncode, res.stdout.strip(), res.stderr.strip()
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return -1, "", str(exc)
+
+
+class AgentAdapter(ABC):
+    """Common non-interactive automation adapter contract."""
+
+    adapter_type: str = ""
+    default_quota_group: str = ""
+    enabled_by_default: bool = True
+
+    def __init__(self, name: str | None = None, quota_group: str | None = None, model: str | None = None) -> None:
+        self.name = (name or self.adapter_type).casefold()
+        self.quota_group = quota_group or self.default_quota_group or self.name
+        self.model = model
+
+    @abstractmethod
+    def check_availability(self) -> AdapterAvailability:
+        """Inspect local binary and documentation/support readiness."""
+
+    @abstractmethod
+    def preflight_billing(self, policy: ExecutionPolicy, *, agent_spend_cap: float = 0.0) -> BillingPreflightResult:
+        """Verify auth and billing guarantees before starting an execution attempt."""
+
+    @abstractmethod
+    def execute(
+        self,
+        request: AgentRunRequest,
+        *,
+        cancel_event: threading.Event | None = None,
+        on_event: Callable[[dict[str, Any]], None] | None = None,
+    ) -> AgentRunResult:
+        """Run non-interactive task execution cleanly with structured outcome."""
+
+
+class ClaudeCodeAdapter(AgentAdapter):
+    adapter_type = "claude"
+    default_quota_group = "anthropic-claude-subscription"
+    enabled_by_default = True
+
+    def _binary(self) -> str | None:
+        return _find_binary("claude", (Path.home() / ".local" / "bin" / "claude",))
+
+    def check_availability(self) -> AdapterAvailability:
+        binary = self._binary()
+        if not binary:
+            return AdapterAvailability(
+                name=self.name, adapter=self.adapter_type, installed=False,
+                binary_path=None, version=None, enabled_by_default=True,
+                quota_group=self.quota_group, reason="claude binary not found on PATH",
+            )
+        rc, out, err = _run_probe([binary, "--version"])
+        ver = out or err or None
+        return AdapterAvailability(
+            name=self.name, adapter=self.adapter_type, installed=True,
+            binary_path=binary, version=ver, enabled_by_default=True,
+            quota_group=self.quota_group, reason="Installed locally" if rc == 0 else "Version probe failed",
+            docs_notes=(
+                "Uses `claude -p --output-format stream-json --verbose`; never uses `--bare` or `--dangerously-skip-permissions`.",
+                "Shares rolling 5h/weekly quota with Claude Web and Desktop.",
+            ),
+        )
+
+    def preflight_billing(self, policy: ExecutionPolicy, *, agent_spend_cap: float = 0.0) -> BillingPreflightResult:
+        avail = self.check_availability()
+        if not avail.installed or not avail.binary_path:
+            return BillingPreflightResult(
+                eligible=False, billing_mode="unknown", confidence="high",
+                reason="claude CLI is not installed",
+            )
+        conflicts = detect_conflicting_env("claude")
+        if conflicts and policy.subscription_only:
+            return BillingPreflightResult(
+                eligible=False, billing_mode="api_metered", confidence="high",
+                reason="Conflicting API or cloud billing environment variable(s) present: " + ", ".join(conflicts),
+                conflicting_env_vars=conflicts,
+            )
+
+        rc, out, err = _run_probe([avail.binary_path, "auth", "status"])
+        if rc != 0:
+            return BillingPreflightResult(
+                eligible=False, billing_mode="unknown", confidence="medium",
+                requires_interactive_auth=True,
+                reason="claude auth status failed; interactive `claude auth login` may be required",
+                warnings=(redact_sensitive(err or out),),
+            )
+        try:
+            payload = json.loads(out)
+        except json.JSONDecodeError:
+            return BillingPreflightResult(
+                eligible=False, billing_mode="unknown", confidence="low",
+                requires_interactive_auth=True,
+                reason="Could not parse claude auth status JSON; refusing unsafe execution",
+            )
+        # Never store/expose email, orgId, orgName, or user paths from payload.
+        logged_in = bool(payload.get("loggedIn"))
+        auth_method = str(payload.get("authMethod", ""))
+        api_provider = str(payload.get("apiProvider", ""))
+        sub_type = str(payload.get("subscriptionType") or payload.get("planTier") or "")
+        if not logged_in:
+            return BillingPreflightResult(
+                eligible=False, billing_mode="unknown", confidence="high",
+                requires_interactive_auth=True, reason="Claude CLI reports loggedIn=false; run interactive login",
+            )
+        is_sub = auth_method == "claude.ai" and api_provider == "firstParty" and bool(sub_type)
+        if is_sub and not conflicts:
+            return BillingPreflightResult(
+                eligible=True,
+                billing_mode="subscription",
+                confidence="high",
+                reason=f"Verified claude.ai subscription session (tier={sub_type})",
+                uncertainties=(
+                    "Server-side claude.ai Usage Credits ('extra usage') setting cannot be verified locally; ensure it is disabled on your account if $0 overages are required.",
+                ),
+            )
+        if not policy.subscription_only and min(policy.max_additional_spend_usd, agent_spend_cap if agent_spend_cap > 0 else policy.max_additional_spend_usd) > 0:
+            return BillingPreflightResult(
+                eligible=True,
+                billing_mode="paid_authorized",
+                confidence="medium",
+                reason=f"Non-subscription billing authorized by explicit spend cap (authMethod={auth_method or 'unknown'})",
+                conflicting_env_vars=conflicts,
+            )
+        return BillingPreflightResult(
+            eligible=False,
+            billing_mode="api_metered" if conflicts or auth_method != "claude.ai" else "unknown",
+            confidence="high",
+            requires_interactive_auth=(auth_method != "claude.ai"),
+            reason=f"Subscription-only policy rejected authMethod={auth_method!r}, apiProvider={api_provider!r}",
+            conflicting_env_vars=conflicts,
+        )
+
+    def build_command(self, binary: str, request: AgentRunRequest) -> list[str]:
+        perm_mode = "plan" if request.role == "review" else "acceptEdits"
+        cmd = [
+            binary,
+            "-p",
+            request.prompt,
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--permission-mode",
+            perm_mode,
+            "--permission-prompts",
+            "none",
+        ]
+        if request.role == "review":
+            cmd.extend(["--disallowedTools", "Edit,Write,NotebookEdit"])
+        if request.session_id:
+            cmd.extend(["--resume", request.session_id])
+        if request.model or self.model:
+            cmd.extend(["--model", str(request.model or self.model)])
+        return cmd
+
+    def execute(
+        self,
+        request: AgentRunRequest,
+        *,
+        cancel_event: threading.Event | None = None,
+        on_event: Callable[[dict[str, Any]], None] | None = None,
+    ) -> AgentRunResult:
+        preflight = self.preflight_billing(request.policy)
+        if not preflight.eligible:
+            outcome = ExecutionOutcome.AUTH_REQUIRED if preflight.requires_interactive_auth else ExecutionOutcome.SPEND_AUTH_REQUIRED
+            return AgentRunResult(
+                outcome=outcome, exit_code=None, error_message=preflight.reason,
+                billing_mode=preflight.billing_mode,
+            )
+        binary = self._binary()
+        assert binary is not None
+        cmd = self.build_command(binary, request)
+        redacted_cmd = " ".join(shlex.quote(arg if i != 2 else "<PROMPT>") for i, arg in enumerate(cmd))
+        raw = run_streaming_subprocess(
+            cmd, cwd=request.cwd, stdin_text=None, timeout_seconds=request.timeout_seconds,
+            log_path=request.log_path, cancel_event=cancel_event, on_event=on_event,
+        )
+        outcome = classify_output(
+            provider="claude",
+            exit_code=raw["exit_code"],
+            stdout=raw["stdout"],
+            stderr=raw["stderr"],
+            events=raw["events"],
+            timed_out=raw["timed_out"],
+        )
+        combined_text = "\n".join((raw["final_output"], raw["stdout"], raw["stderr"]))
+        reset_at = parse_reset_time(combined_text) if outcome == ExecutionOutcome.USAGE_LIMIT else None
+        err = "" if outcome == ExecutionOutcome.SUCCESS else redact_sensitive(raw["stderr"] or raw["final_output"] or f"exit={raw['exit_code']}")[:500]
+        return AgentRunResult(
+            outcome=outcome,
+            exit_code=raw["exit_code"],
+            session_id=raw["session_id"],
+            summary=redact_sensitive(raw["final_output"][:400]) if outcome == ExecutionOutcome.SUCCESS else err,
+            final_output=raw["final_output"],
+            reset_at=reset_at,
+            error_message=err,
+            billing_mode=preflight.billing_mode,
+            duration_seconds=raw["duration_seconds"],
+            events_count=len(raw["events"]),
+            command_redacted=redacted_cmd,
+            log_path=str(request.log_path) if request.log_path else None,
+        )
+
+
+class CodexAdapter(AgentAdapter):
+    adapter_type = "codex"
+    default_quota_group = "openai-chatgpt-subscription"
+    enabled_by_default = True
+
+    def _binary(self) -> str | None:
+        return _find_binary("codex", (Path("/opt/homebrew/bin/codex"), Path("/usr/local/bin/codex")))
+
+    def check_availability(self) -> AdapterAvailability:
+        binary = self._binary()
+        if not binary:
+            return AdapterAvailability(
+                name=self.name, adapter=self.adapter_type, installed=False,
+                binary_path=None, version=None, enabled_by_default=True,
+                quota_group=self.quota_group, reason="codex binary not found on PATH",
+            )
+        rc, out, err = _run_probe([binary, "--version"])
+        ver = out or err or None
+        return AdapterAvailability(
+            name=self.name, adapter=self.adapter_type, installed=True,
+            binary_path=binary, version=ver, enabled_by_default=True,
+            quota_group=self.quota_group, reason="Installed locally" if rc == 0 else "Version probe failed",
+            docs_notes=(
+                "Uses `codex exec --json -s workspace-write|read-only -C <dir> -`; never uses dangerous sandbox bypass.",
+                "Shares ChatGPT subscription quota pool across ChatGPT and Codex CLI.",
+            ),
+        )
+
+    def preflight_billing(self, policy: ExecutionPolicy, *, agent_spend_cap: float = 0.0) -> BillingPreflightResult:
+        avail = self.check_availability()
+        if not avail.installed or not avail.binary_path:
+            return BillingPreflightResult(
+                eligible=False, billing_mode="unknown", confidence="high",
+                reason="codex CLI is not installed",
+            )
+        conflicts = detect_conflicting_env("codex")
+        if conflicts and policy.subscription_only:
+            return BillingPreflightResult(
+                eligible=False, billing_mode="api_metered", confidence="high",
+                reason="Conflicting OpenAI/Codex API key env var(s) present: " + ", ".join(conflicts),
+                conflicting_env_vars=conflicts,
+            )
+        rc, out, err = _run_probe([avail.binary_path, "login", "status"])
+        status_text = (out or err).casefold()
+        if rc != 0:
+            return BillingPreflightResult(
+                eligible=False, billing_mode="unknown", confidence="medium",
+                requires_interactive_auth=True,
+                reason="codex login status failed; interactive `codex login` required",
+            )
+        if "logged in using chatgpt" in status_text and not conflicts:
+            return BillingPreflightResult(
+                eligible=True,
+                billing_mode="subscription",
+                confidence="high",
+                reason="Verified ChatGPT subscription login (`codex login status`)",
+                uncertainties=(
+                    "Server-side purchased Codex/ChatGPT extra credits cannot be inspected via `codex login status`; keep extra credits disabled if $0 overages are required.",
+                ),
+            )
+        if not policy.subscription_only and min(policy.max_additional_spend_usd, agent_spend_cap if agent_spend_cap > 0 else policy.max_additional_spend_usd) > 0:
+            return BillingPreflightResult(
+                eligible=True,
+                billing_mode="paid_authorized",
+                confidence="medium",
+                reason="API/non-subscription Codex mode enabled under explicit spend cap",
+                conflicting_env_vars=conflicts,
+            )
+        return BillingPreflightResult(
+            eligible=False,
+            billing_mode="api_metered" if "api" in status_text or conflicts else "unknown",
+            confidence="high",
+            requires_interactive_auth=("chatgpt" not in status_text),
+            reason=f"Subscription-only policy requires ChatGPT login; observed: {redact_sensitive(out or err)}",
+            conflicting_env_vars=conflicts,
+        )
+
+    def build_command(self, binary: str, request: AgentRunRequest) -> list[str]:
+        sandbox = "read-only" if request.role == "review" else "workspace-write"
+        if request.session_id:
+            cmd = [
+                binary,
+                "exec",
+                "resume",
+                request.session_id,
+                "--json",
+                "--skip-git-repo-check",
+            ]
+        else:
+            cmd = [
+                binary,
+                "exec",
+                "--json",
+                "-C",
+                str(request.cwd),
+                "-s",
+                sandbox,
+                "--skip-git-repo-check",
+            ]
+        if request.model or self.model:
+            cmd.extend(["-m", str(request.model or self.model)])
+        cmd.append("-")
+        return cmd
+
+    def execute(
+        self,
+        request: AgentRunRequest,
+        *,
+        cancel_event: threading.Event | None = None,
+        on_event: Callable[[dict[str, Any]], None] | None = None,
+    ) -> AgentRunResult:
+        preflight = self.preflight_billing(request.policy)
+        if not preflight.eligible:
+            outcome = ExecutionOutcome.AUTH_REQUIRED if preflight.requires_interactive_auth else ExecutionOutcome.SPEND_AUTH_REQUIRED
+            return AgentRunResult(
+                outcome=outcome, exit_code=None, error_message=preflight.reason,
+                billing_mode=preflight.billing_mode,
+            )
+        binary = self._binary()
+        assert binary is not None
+        cmd = self.build_command(binary, request)
+        redacted_cmd = " ".join(shlex.quote(arg) for arg in cmd) + " <stdin:PROMPT>"
+        raw = run_streaming_subprocess(
+            cmd, cwd=request.cwd, stdin_text=request.prompt, timeout_seconds=request.timeout_seconds,
+            log_path=request.log_path, cancel_event=cancel_event, on_event=on_event,
+        )
+        outcome = classify_output(
+            provider="codex",
+            exit_code=raw["exit_code"],
+            stdout=raw["stdout"],
+            stderr=raw["stderr"],
+            events=raw["events"],
+            timed_out=raw["timed_out"],
+        )
+        combined_text = "\n".join((raw["final_output"], raw["stdout"], raw["stderr"]))
+        reset_at = parse_reset_time(combined_text) if outcome == ExecutionOutcome.USAGE_LIMIT else None
+        err = "" if outcome == ExecutionOutcome.SUCCESS else redact_sensitive(raw["stderr"] or raw["final_output"] or f"exit={raw['exit_code']}")[:500]
+        return AgentRunResult(
+            outcome=outcome,
+            exit_code=raw["exit_code"],
+            session_id=raw["session_id"],
+            summary=redact_sensitive(raw["final_output"][:400]) if outcome == ExecutionOutcome.SUCCESS else err,
+            final_output=raw["final_output"],
+            reset_at=reset_at,
+            error_message=err,
+            billing_mode=preflight.billing_mode,
+            duration_seconds=raw["duration_seconds"],
+            events_count=len(raw["events"]),
+            command_redacted=redacted_cmd,
+            log_path=str(request.log_path) if request.log_path else None,
+        )
+
+
+class AntigravityAdapter(AgentAdapter):
+    """Guarded adapter for Google Antigravity CLI (`agy`). Disabled by default."""
+
+    adapter_type = "antigravity"
+    default_quota_group = "google-ai-subscription"
+    enabled_by_default = False
+
+    def _binary(self) -> str | None:
+        return _find_binary("agy")
+
+    def _inspect_credit_settings(self) -> tuple[bool | None, str]:
+        paths = (
+            Path.home() / ".gemini" / "antigravity-cli" / "settings.json",
+            Path.home() / ".gemini" / "config" / "config.json",
+        )
+        for path in paths:
+            if not path.is_file():
+                continue
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                return None, f"Unreadable settings file: {path.name}"
+            if data.get("useAiCredits") is True or data.get("useG1Credits") is True:
+                return False, f"Paid credit fallback is enabled in {path.name}"
+            if data.get("useAiCredits") is False and data.get("useG1Credits") is False:
+                return True, f"Verified useAiCredits=false and useG1Credits=false in {path.name}"
+        return None, "Could not confirm useAiCredits=false / useG1Credits=false in Antigravity config"
+
+    def check_availability(self) -> AdapterAvailability:
+        binary = self._binary()
+        if not binary:
+            return AdapterAvailability(
+                name=self.name, adapter=self.adapter_type, installed=False,
+                binary_path=None, version=None, enabled_by_default=False,
+                quota_group=self.quota_group,
+                reason="agy binary not installed; disabled by default",
+                docs_notes=(
+                    "Consumer Google AI plans caution against unattended background polling loops.",
+                    "Requires useAiCredits=false & useG1Credits=false to avoid credit charges.",
+                ),
+            )
+        rc, out, err = _run_probe([binary, "--version"])
+        return AdapterAvailability(
+            name=self.name, adapter=self.adapter_type, installed=True,
+            binary_path=binary, version=out or err or None, enabled_by_default=False,
+            quota_group=self.quota_group,
+            reason="Installed, but disabled by default pending explicit config/ToS opt-in" if rc == 0 else "Version probe failed",
+        )
+
+    def preflight_billing(self, policy: ExecutionPolicy, *, agent_spend_cap: float = 0.0) -> BillingPreflightResult:
+        avail = self.check_availability()
+        if not avail.installed or not avail.binary_path:
+            return BillingPreflightResult(
+                eligible=False, billing_mode="unknown", confidence="high",
+                reason="agy CLI is not installed (adapter disabled)",
+            )
+        conflicts = detect_conflicting_env("antigravity")
+        if conflicts and policy.subscription_only:
+            return BillingPreflightResult(
+                eligible=False, billing_mode="api_metered", confidence="high",
+                reason="Conflicting Google/Gemini API or Cloud env var(s) set: " + ", ".join(conflicts),
+                conflicting_env_vars=conflicts,
+            )
+        credit_safe, credit_msg = self._inspect_credit_settings()
+        if credit_safe is False and policy.subscription_only:
+            return BillingPreflightResult(
+                eligible=False, billing_mode="paid_authorized", confidence="high",
+                reason=credit_msg,
+            )
+        if credit_safe is None and policy.subscription_only:
+            return BillingPreflightResult(
+                eligible=False, billing_mode="unknown", confidence="low",
+                reason=f"Billing confidence insufficient for subscription-only mode: {credit_msg}",
+                uncertainties=("Consumer Google AI accounts risk abuse detection if used in aggressive background daemons.",),
+            )
+        return BillingPreflightResult(
+            eligible=True, billing_mode="subscription" if policy.subscription_only else "paid_authorized",
+            confidence="medium", reason=credit_msg,
+            warnings=("Avoid tight polling or daemonized unattended loops on consumer Google AI plans.",),
+        )
+
+    def execute(
+        self,
+        request: AgentRunRequest,
+        *,
+        cancel_event: threading.Event | None = None,
+        on_event: Callable[[dict[str, Any]], None] | None = None,
+    ) -> AgentRunResult:
+        preflight = self.preflight_billing(request.policy)
+        if not preflight.eligible:
+            return AgentRunResult(
+                outcome=ExecutionOutcome.SPEND_AUTH_REQUIRED, exit_code=None,
+                error_message=preflight.reason, billing_mode=preflight.billing_mode,
+            )
+        binary = self._binary()
+        assert binary is not None
+        cmd = [binary, "-p", request.prompt, "--output-format", "stream-json", "--sandbox"]
+        if request.role != "review":
+            cmd.extend(["--mode", "accept-edit"])
+        raw = run_streaming_subprocess(
+            cmd, cwd=request.cwd, stdin_text=None, timeout_seconds=request.timeout_seconds,
+            log_path=request.log_path, cancel_event=cancel_event, on_event=on_event,
+        )
+        outcome = classify_output(
+            provider="antigravity", exit_code=raw["exit_code"], stdout=raw["stdout"],
+            stderr=raw["stderr"], events=raw["events"], timed_out=raw["timed_out"],
+        )
+        return AgentRunResult(
+            outcome=outcome, exit_code=raw["exit_code"], session_id=raw["session_id"],
+            summary=redact_sensitive(raw["final_output"][:400]), final_output=raw["final_output"],
+            reset_at=parse_reset_time(raw["stdout"] + "\n" + raw["stderr"]) if outcome == ExecutionOutcome.USAGE_LIMIT else None,
+            error_message="" if outcome == ExecutionOutcome.SUCCESS else redact_sensitive(raw["stderr"] or raw["stdout"])[:500],
+            billing_mode=preflight.billing_mode, duration_seconds=raw["duration_seconds"],
+            events_count=len(raw["events"]), command_redacted="agy -p <PROMPT> --output-format stream-json",
+            log_path=str(request.log_path) if request.log_path else None,
+        )
+
+
+class GeminiCLIAdapter(AgentAdapter):
+    """Guarded adapter for Gemini CLI (`gemini`). Disabled by default."""
+
+    adapter_type = "gemini"
+    default_quota_group = "google-ai-subscription"
+    enabled_by_default = False
+
+    def _binary(self) -> str | None:
+        return _find_binary("gemini")
+
+    def check_availability(self) -> AdapterAvailability:
+        binary = self._binary()
+        if not binary:
+            return AdapterAvailability(
+                name=self.name, adapter=self.adapter_type, installed=False,
+                binary_path=None, version=None, enabled_by_default=False,
+                quota_group=self.quota_group,
+                reason="gemini binary not installed; disabled by default",
+                docs_notes=(
+                    "Exit codes documented as 0 (ok), 1 (error), 42 (FatalInputError), 53 (FatalTurnLimitedError).",
+                    "Consumer Google AI plans do not expose deterministic CLI billing preflight; disabled by default.",
+                ),
+            )
+        rc, out, err = _run_probe([binary, "--version"])
+        return AdapterAvailability(
+            name=self.name, adapter=self.adapter_type, installed=True,
+            binary_path=binary, version=out or err or None, enabled_by_default=False,
+            quota_group=self.quota_group,
+            reason="Installed, but disabled by default because billing mode cannot be verified non-interactively" if rc == 0 else "Version probe failed",
+        )
+
+    def preflight_billing(self, policy: ExecutionPolicy, *, agent_spend_cap: float = 0.0) -> BillingPreflightResult:
+        avail = self.check_availability()
+        if not avail.installed:
+            return BillingPreflightResult(
+                eligible=False, billing_mode="unknown", confidence="high",
+                reason="gemini CLI is not installed (adapter disabled)",
+            )
+        conflicts = detect_conflicting_env("gemini")
+        if conflicts and policy.subscription_only:
+            return BillingPreflightResult(
+                eligible=False, billing_mode="api_metered", confidence="high",
+                reason="Conflicting Gemini/Google Cloud env var(s) present: " + ", ".join(conflicts),
+                conflicting_env_vars=conflicts,
+            )
+        if policy.subscription_only:
+            return BillingPreflightResult(
+                eligible=False,
+                billing_mode="unknown",
+                confidence="low",
+                requires_interactive_auth=True,
+                reason="Gemini CLI does not expose a verified non-interactive subscription/OAuth billing preflight; refused under subscription-only policy",
+                uncertainties=("Consumer Google AI Pro plans may fall back to free-tier CLI quotas or paid Code Assist licenses.",),
+            )
+        if min(policy.max_additional_spend_usd, agent_spend_cap if agent_spend_cap > 0 else policy.max_additional_spend_usd) > 0:
+            return BillingPreflightResult(
+                eligible=True, billing_mode="paid_authorized", confidence="medium",
+                reason="Paid Gemini execution explicitly authorized under spend cap",
+                conflicting_env_vars=conflicts,
+            )
+        return BillingPreflightResult(
+            eligible=False, billing_mode="unknown", confidence="low",
+            reason="Additional spend cap must be > 0 to use unverified Gemini billing mode",
+        )
+
+    def execute(
+        self,
+        request: AgentRunRequest,
+        *,
+        cancel_event: threading.Event | None = None,
+        on_event: Callable[[dict[str, Any]], None] | None = None,
+    ) -> AgentRunResult:
+        preflight = self.preflight_billing(request.policy)
+        if not preflight.eligible:
+            return AgentRunResult(
+                outcome=ExecutionOutcome.SPEND_AUTH_REQUIRED, exit_code=None,
+                error_message=preflight.reason, billing_mode=preflight.billing_mode,
+            )
+        binary = self._binary()
+        assert binary is not None
+        cmd = [binary, "-p", request.prompt, "--output-format", "stream-json"]
+        if request.model or self.model:
+            cmd.extend(["-m", str(request.model or self.model)])
+        raw = run_streaming_subprocess(
+            cmd, cwd=request.cwd, stdin_text=None, timeout_seconds=request.timeout_seconds,
+            log_path=request.log_path, cancel_event=cancel_event, on_event=on_event,
+        )
+        outcome = classify_output(
+            provider="gemini", exit_code=raw["exit_code"], stdout=raw["stdout"],
+            stderr=raw["stderr"], events=raw["events"], timed_out=raw["timed_out"],
+        )
+        return AgentRunResult(
+            outcome=outcome, exit_code=raw["exit_code"], session_id=raw["session_id"],
+            summary=redact_sensitive(raw["final_output"][:400]), final_output=raw["final_output"],
+            reset_at=parse_reset_time(raw["stdout"] + "\n" + raw["stderr"]) if outcome == ExecutionOutcome.USAGE_LIMIT else None,
+            error_message="" if outcome == ExecutionOutcome.SUCCESS else redact_sensitive(raw["stderr"] or raw["stdout"])[:500],
+            billing_mode=preflight.billing_mode, duration_seconds=raw["duration_seconds"],
+            events_count=len(raw["events"]), command_redacted="gemini -p <PROMPT> --output-format stream-json",
+            log_path=str(request.log_path) if request.log_path else None,
+        )
+
+
+class SimulatedAdapter(AgentAdapter):
+    """Deterministic programmable adapter for testing failover, isolation, and reviews."""
+
+    adapter_type = "simulated"
+    enabled_by_default = True
+
+    def __init__(
+        self,
+        name: str,
+        *,
+        quota_group: str | None = None,
+        handler: Callable[[AgentRunRequest], AgentRunResult] | None = None,
+        preflight_handler: Callable[[ExecutionPolicy], BillingPreflightResult] | None = None,
+        model: str | None = None,
+    ) -> None:
+        super().__init__(name=name, quota_group=quota_group or f"sim-{name}", model=model)
+        self._handler = handler
+        self._preflight_handler = preflight_handler
+        self.calls: list[AgentRunRequest] = []
+
+    def check_availability(self) -> AdapterAvailability:
+        return AdapterAvailability(
+            name=self.name, adapter="simulated", installed=True, binary_path="simulated://local",
+            version="sim-1.0", enabled_by_default=True, quota_group=self.quota_group,
+            reason="Deterministic test simulator",
+        )
+
+    def preflight_billing(self, policy: ExecutionPolicy, *, agent_spend_cap: float = 0.0) -> BillingPreflightResult:
+        if self._preflight_handler is not None:
+            return self._preflight_handler(policy)
+        return BillingPreflightResult(
+            eligible=True, billing_mode="subscription", confidence="high",
+            reason=f"Simulated subscription session for {self.name}",
+        )
+
+    def execute(
+        self,
+        request: AgentRunRequest,
+        *,
+        cancel_event: threading.Event | None = None,
+        on_event: Callable[[dict[str, Any]], None] | None = None,
+    ) -> AgentRunResult:
+        self.calls.append(request)
+        preflight = self.preflight_billing(request.policy)
+        if not preflight.eligible:
+            outcome = ExecutionOutcome.AUTH_REQUIRED if preflight.requires_interactive_auth else ExecutionOutcome.SPEND_AUTH_REQUIRED
+            return AgentRunResult(
+                outcome=outcome, exit_code=1, error_message=preflight.reason,
+                billing_mode=preflight.billing_mode,
+            )
+        if self._handler is None:
+            return AgentRunResult(
+                outcome=ExecutionOutcome.SUCCESS, exit_code=0,
+                session_id=f"sim-{self.name}-{len(self.calls)}",
+                summary=f"Simulated completion by {self.name}",
+                final_output=f"Simulated completion by {self.name}",
+            )
+        res = self._handler(request)
+        if on_event is not None:
+            on_event({"type": "simulated", "agent": self.name, "outcome": res.outcome.value})
+        return res
+
+
+ADAPTER_CLASSES: dict[str, type[AgentAdapter]] = {
+    "claude": ClaudeCodeAdapter,
+    "codex": CodexAdapter,
+    "antigravity": AntigravityAdapter,
+    "gemini": GeminiCLIAdapter,
+}
+
+
+def build_adapter_from_config(cfg: Mapping[str, Any], overrides: Mapping[str, AgentAdapter] | None = None) -> AgentAdapter:
+    name = str(cfg["name"]).casefold()
+    if overrides and name in overrides:
+        return overrides[name]
+    adapter_key = str(cfg.get("adapter", name)).casefold()
+    cls = ADAPTER_CLASSES.get(adapter_key)
+    if cls is None:
+        raise ResearchError(f"Unknown agent adapter: {adapter_key}")
+    return cls(name=name, quota_group=str(cfg.get("quota_group") or ""), model=cfg.get("model"))
