@@ -1100,7 +1100,7 @@ class AutonomousScheduler:
                                 for fut in done:
                                     fut.result()
 
-                report = overnight_report(self.store, run_id=run_id)
+                report = overnight_report(self.store, run_id=run_id, now_dt=self.clock())
                 finish_execution_run(
                     self.store, run_id, exit_status,
                     {"stop_reason": stop_reason, "tasks_attempted": report["tasks_attempted"]},

@@ -151,7 +151,7 @@ class SchedulerScenarioTests(unittest.TestCase):
                 final_output='<<<ARO_REVIEW_JSON>>>\n{"decision":"inconclusive","note":"Waiting human final check"}\n<<<END_ARO_REVIEW_JSON>>>',
             )
 
-        clock = SimulatedClock()
+        clock = SimulatedClock(datetime(2026, 1, 15, 12, 0, 0, tzinfo=timezone.utc))
         sched = self._make_scheduler(
             ExecutionPolicy(max_concurrency=1),
             adapters={"claude": SimulatedAdapter("claude", quota_group="qg-claude", handler=claude_hits_limit),
@@ -289,7 +289,7 @@ class SchedulerScenarioTests(unittest.TestCase):
         _seed_task(self.store, "T1", "Shared quota task")
         configure_task(self.store, "T1", preferred_agents=["antigravity"])
 
-        clock = SimulatedClock()
+        clock = SimulatedClock(datetime(2026, 1, 15, 12, 0, 0, tzinfo=timezone.utc))
         sched = AutonomousScheduler(
             self.store,
             ExecutionPolicy(allowed_agents=("antigravity", "gemini", "codex"), max_wait_cycles=0),
@@ -344,7 +344,7 @@ class SchedulerScenarioTests(unittest.TestCase):
     # 14. Capacity recovery + 16. All agents unavailable waiting state
     def test_14_16_all_agents_unavailable_waits_and_recovers(self):
         _seed_task(self.store, "T1", "Wait and recover")
-        clock = SimulatedClock()
+        clock = SimulatedClock(datetime(2026, 1, 15, 12, 0, 0, tzinfo=timezone.utc))
         # Pre-populate both quota groups in cooldown until 5 minutes from now.
         mark_quota_unavailable(
             self.store, "qg-claude", "limit",

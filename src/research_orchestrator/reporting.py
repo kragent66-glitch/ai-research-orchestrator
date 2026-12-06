@@ -15,7 +15,12 @@ from .runtime_state import (
 from .store import Store
 
 
-def overnight_report(store: Store, *, run_id: str | None = None) -> dict[str, Any]:
+def overnight_report(
+    store: Store,
+    *,
+    run_id: str | None = None,
+    now_dt=None,
+) -> dict[str, Any]:
     """Summarize execution attempts, failovers, reviews, changes, and spending uncertainties."""
     tasks = store.status()
     task_map = {t["id"]: t for t in tasks}
@@ -52,7 +57,7 @@ def overnight_report(store: Store, *, run_id: str | None = None) -> dict[str, An
         ]
 
     settings_map = get_task_settings_map(store)
-    capacity = get_provider_capacity(store)
+    capacity = get_provider_capacity(store, now_dt=now_dt)
 
     attempted_ids = sorted({a["task"] for a in attempts})
     time_per_agent: dict[str, float] = {}
