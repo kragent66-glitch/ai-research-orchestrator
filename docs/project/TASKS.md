@@ -12,10 +12,8 @@
 - [x] Reconcile, verify, and merge researcher onboarding [PR #11](https://github.com/mahsagoli91/ai-research-orchestrator/pull/11) into `feature/github-sync-v0.2` (`664eeda`).
 - [x] Create disposable private repository `mahsagoli91/ai-research-orchestrator-integration-test` and private Projects V2 board `ARO Integration Test`, execute full live integration plan, and record sanitized evidence in [LIVE_INTEGRATION_EVIDENCE.md](../audit-v0.2-independent/LIVE_INTEGRATION_EVIDENCE.md).
 - [x] Verify GitHub `pypi` environment protections (`required_reviewers: [mahsagoli91]`, branch policy restricted to `main`).
-
-## In Progress / Final Release Preparation
-- [ ] Merge PR #5 into `main`, verify final `main` CI & clean-room release artifacts, and create reviewed `v0.2.0a1` tag + draft GitHub pre-release.
+- [x] Merge PR #5 into `main` (`ce856510480d794082fbd21067b0eeb39995e337`), verify 7/7 `main` CI (`47677297882`) and clean-room release artifacts, create annotated tag `v0.2.0a1` (`8df3c2a1095660af36dad85c1d0557c5f2ef3a02`), create draft GitHub pre-release, and close Issue #4.
 
 ## Pending Owner Action (Explicit Publication Boundary)
 - [ ] Confirm `main` branch protection / rulesets and PyPI-side Trusted Publisher tuple (`mahsagoli91/ai-research-orchestrator`, `publish.yml`, `pypi`).
-- [ ] Run `Publish to PyPI` workflow for `v0.2.0a1` and approve `pypi` environment deployment when ready to publish.
+- [ ] Run `Publish to PyPI` workflow on `main` (`release_tag=v0.2.0a1`, `reviewed_commit=ce856510480d794082fbd21067b0eeb39995e337`), approve `pypi` environment deployment, verify `pip install --pre ai-research-orchestrator==0.2.0a1`, and publish the draft GitHub pre-release.

@@ -10,7 +10,7 @@
 - [x] Publication privacy scan (`research privacy-scan`) reports 0 findings on exported tree.
 - [x] **Disposable live GitHub test executed** (`2026-12-06`, see [LIVE_INTEGRATION_EVIDENCE.md](../audit-v0.2-independent/LIVE_INTEGRATION_EVIDENCE.md)).
 - [x] **GitHub `pypi` environment hardened & verified** (`required_reviewers: [mahsagoli91]`, branch policy restricted to `main`).
-- [ ] **PR #5 merged into `main`**, hosted CI verified green on `main`, and `v0.2.0a1` tag + draft GitHub pre-release prepared.
+- [x] **PR #5 merged into `main` (`ce856510480d794082fbd21067b0eeb39995e337`)**, hosted CI verified green (`47677297882`), clean-room `main` artifacts verified, annotated tag `v0.2.0a1` (`8df3c2a1095660af36dad85c1d0557c5f2ef3a02`) pushed, and draft GitHub pre-release created.
 - [ ] **Explicit PyPI publication authorization & trigger** from repository owner.
 
 ## Live Integration Test & Environment Status (Verified 2026-12-06)
@@ -24,19 +24,15 @@
    - Repository `main` branch currently has no branch protection or ruleset configured (`HTTP 404` / `[]`).
    - PyPI-side Trusted Publisher tuple (`mahsagoli91/ai-research-orchestrator`, `publish.yml`, `pypi`) must be confirmed on PyPI directly.
 
-## Post-Approval Tag & Publication Steps (Only After Gates & Explicit Authorization)
+## Post-Approval Tag & Publication Steps (`v0.2.0a1`)
 
-1. Verify `main` is at the merged, CI-green commit (`COMMIT_SHA=$(git rev-parse main)`).
-2. Create signed/annotated tag:
-   ```sh
-   git tag -a v0.2.0a1 "$COMMIT_SHA" -m "ai-research-orchestrator v0.2.0a1"
-   git push origin v0.2.0a1
-   ```
-3. Create GitHub **Pre-release** for `v0.2.0a1` using the draft notes below.
-4. Trigger **Actions -> Publish to PyPI -> Run workflow** from branch `main` with:
+Annotated tag `v0.2.0a1` (`8df3c2a1095660af36dad85c1d0557c5f2ef3a02`) already points to reviewed commit `ce856510480d794082fbd21067b0eeb39995e337`, and a draft GitHub pre-release is prepared. To publish:
+
+1. Under **Actions -> Publish to PyPI -> Run workflow**, select branch `main` and enter:
    - `release_tag`: `v0.2.0a1`
-   - `reviewed_commit`: `<exact 40-char SHA of main>`
-5. Inspect built artifacts/logs, approve the `pypi` environment deployment, then verify in a fresh venv:
+   - `reviewed_commit`: `ce856510480d794082fbd21067b0eeb39995e337`
+2. Inspect the `build` job artifacts/checksums and approve the `pypi` environment deployment.
+3. Verify installation in a fresh venv and publish the draft GitHub pre-release:
    ```sh
    python -m pip install --pre ai-research-orchestrator==0.2.0a1
    research --version
