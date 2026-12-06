@@ -14,10 +14,8 @@
 - [x] Verify GitHub `pypi` environment protections (`required_reviewers: [mahsagoli91]`, branch policy restricted to `main`).
 - [x] Merge PR #5 into `main` (`ce856510480d794082fbd21067b0eeb39995e337`), verify 7/7 `main` CI (`47677297882`) and clean-room artifacts, preserve `v0.2.0a1` (`8df3c2a1095660af36dad85c1d0557c5f2ef3a02`) as an unpublished historical checkpoint, and close Issue #4.
 - [x] Promote package version to `0.2.0`, sanitize public records, and improve recovery docs from live API observations.
-
-## In Progress / Final Release Preparation (`v0.2.0`)
-- [ ] Merge `release/v0.2.0` into `main`, verify 7/7 `main` CI & clean-room `0.2.0` release artifacts, and create reviewed `v0.2.0` tag + draft GitHub release.
+- [x] Merge `release/v0.2.0` into `main` (`6b6ec3faf98c8cee97babce117a8d3ddf456b177`), verify 7/7 `main` CI (`47689606120`) and clean-room `0.2.0` artifacts + `v0.1.0` compatibility, create annotated tag `v0.2.0` (`38a92cda56f151964ef9550020a7a139e3128227`), and prepare draft GitHub release.
 
 ## Pending Owner Action (Explicit Publication Boundary)
 - [ ] Confirm `main` branch protection / rulesets and PyPI-side Trusted Publisher tuple (`mahsagoli91/ai-research-orchestrator`, `publish.yml`, `pypi`).
-- [ ] Run `Publish to PyPI` workflow on `main` (`release_tag=v0.2.0`, `reviewed_commit=<v0.2.0 release SHA>`), approve `pypi` environment deployment, verify `pip install ai-research-orchestrator==0.2.0`, and publish the draft GitHub release.
+- [ ] Run `Publish to PyPI` workflow on `main` (`release_tag=v0.2.0`, `reviewed_commit=6b6ec3faf98c8cee97babce117a8d3ddf456b177`), approve `pypi` environment deployment, verify `pip install ai-research-orchestrator==0.2.0`, and publish the draft GitHub release.
