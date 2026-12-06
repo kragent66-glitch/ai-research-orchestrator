@@ -1593,12 +1593,14 @@ class AutonomousScheduler:
 
                     def _await_futures(futures: set[Future[Any]]) -> None:
                         while futures:
-                            ctrl_now = get_run_control(self.store)
-                            if ctrl_now["state"] == "stop_requested" or (deadline_dt is not None and self.clock() >= deadline_dt):
-                                self.cancel_event.set()
                             done, futures = wait(futures, timeout=0.25, return_when=FIRST_COMPLETED)
                             for fut in done:
                                 fut.result()
+                            if futures:
+                                with self._db_write_lock:
+                                    ctrl_now = get_run_control(self.store)
+                                if ctrl_now["state"] == "stop_requested" or (deadline_dt is not None and self.clock() >= deadline_dt):
+                                    self.cancel_event.set()
 
                     has_impl = any(j[0] == "implement" for j in jobs)
                     if not can_isolate and has_impl:
