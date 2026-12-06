@@ -1,0 +1,170 @@
+"""Structured checkpoint extraction, strict validation, and recovery prompts."""
+from __future__ import annotations
+
+import json
+import re
+from typing import Any
+
+from .policy import redact_sensitive
+
+
+CHECKPOINT_BLOCK_RE = re.compile(
+    r"<<<ARO_CHECKPOINT_JSON>>>(.*?)<<<END_ARO_CHECKPOINT_JSON>>>",
+    re.DOTALL,
+)
+
+ALLOWED_AI_KEYS = {
+    "completed_actions",
+    "remaining_work",
+    "tests_reported",
+    "verification_notes",
+    "continuation_instructions",
+    "ready_for_review",
+    "blocker",
+}
+
+
+def parse_and_validate_ai_checkpoint(raw_output: str) -> tuple[bool, dict[str, Any], str]:
+    """Parse optional structured checkpoint emitted by an agent.
+
+    Returns (valid, payload_dict, error_reason). Invalid blocks are marked valid=False
+    so the scheduler discards them and falls back to machine-observed evidence + last valid checkpoint.
+    """
+    match = CHECKPOINT_BLOCK_RE.search(raw_output or "")
+    if not match:
+        return True, {}, ""
+    raw_json = match.group(1)
+    try:
+        parsed = json.loads(raw_json)
+    except json.JSONDecodeError as exc:
+        return False, {"raw_excerpt": redact_sensitive(raw_json[:200])}, f"Invalid checkpoint JSON: {exc}"
+    if not isinstance(parsed, dict):
+        return False, {}, "Checkpoint payload must be a JSON object"
+    unknown = set(parsed) - ALLOWED_AI_KEYS
+    if unknown:
+        return False, {}, "Unknown checkpoint fields: " + ", ".join(sorted(unknown))
+    clean: dict[str, Any] = {}
+    for list_key in ("completed_actions", "remaining_work"):
+        if list_key in parsed:
+            val = parsed[list_key]
+            if not isinstance(val, list) or not all(isinstance(x, str) for x in val):
+                return False, {}, f"{list_key} must be a list of strings"
+            clean[list_key] = [redact_sensitive(x) for x in val]
+    for str_key in ("tests_reported", "verification_notes", "continuation_instructions", "blocker"):
+        if str_key in parsed and parsed[str_key] is not None:
+            if not isinstance(parsed[str_key], str):
+                return False, {}, f"{str_key} must be a string"
+            clean[str_key] = redact_sensitive(parsed[str_key])
+    if "ready_for_review" in parsed:
+        if not isinstance(parsed["ready_for_review"], bool):
+            return False, {}, "ready_for_review must be a boolean"
+        clean["ready_for_review"] = parsed["ready_for_review"]
+    return True, clean, ""
+
+
+def build_continuation_prompt(
+    *,
+    task: dict[str, Any],
+    prompt_body: str,
+    last_handoff: dict[str, Any] | None,
+    last_checkpoint: dict[str, Any] | None,
+    reviews: list[dict[str, Any]],
+) -> str:
+    """Assemble deterministic prompt context distinguishing machine evidence vs AI reports."""
+    sections = [
+        f"Task ID: {task['id']} | Title: {task['title']} | Prompt Revision: {task['revision']}",
+        f"Objective:\n{task['objective']}",
+        f"Acceptance Criteria:\n{task['acceptance']}",
+        f"Current Authoritative Prompt (Revision {task['revision']}):\n{prompt_body}",
+    ]
+    if last_handoff:
+        hb = last_handoff["body"]
+        sections.append(
+            "Latest Recorded Handoff (inspect workspace artifacts before trusting):\n"
+            f"- Last action: {hb.get('last_action')}\n"
+            f"- Remaining work: {hb.get('remaining_work')}\n"
+            f"- Next action: {hb.get('next_action')}"
+        )
+    if last_checkpoint:
+        me = last_checkpoint.get("machine_evidence", {})
+        ai = last_checkpoint.get("ai_report", {})
+        sections.append(
+            "Latest Valid Checkpoint — Machine-Observed Workspace Evidence (verified by scheduler):\n"
+            + json.dumps(me, ensure_ascii=False, indent=2)
+        )
+        if ai:
+            sections.append(
+                "Latest Valid Checkpoint — AI-Reported Summary (UNVERIFIED claim, re-check against files/tests):\n"
+                + json.dumps(ai, ensure_ascii=False, indent=2)
+            )
+    if reviews:
+        rev_lines = [f"- [{r['decision']}] by {r['reviewer']}: {r['note']}" for r in reviews]
+        sections.append("Prior Review Feedback to Address:\n" + "\n".join(rev_lines))
+
+    sections.append(
+        "Execution Instructions:\n"
+        "1. Verify existing repository/worktree files and tests before redoing completed work.\n"
+        "2. Make reproducible changes strictly aligned with the acceptance criteria.\n"
+        "3. Optionally end your final response with a checkpoint block:\n"
+        "<<<ARO_CHECKPOINT_JSON>>>\n"
+        '{"completed_actions": [...], "remaining_work": [...], "tests_reported": "...", "ready_for_review": true}\n'
+        "<<<END_ARO_CHECKPOINT_JSON>>>"
+    )
+    return "\n\n".join(sections)
+
+
+def build_verification_prompt(
+    *,
+    task: dict[str, Any],
+    prompt_body: str,
+    handoff: dict[str, Any],
+    machine_evidence: dict[str, Any],
+    proof_note: str | None = None,
+) -> str:
+    """Assemble strict read-only independent verification prompt."""
+    sections = [
+        f"INDEPENDENT VERIFICATION ASSIGNMENT — Task: {task['id']} (Revision {task['revision']})",
+        f"Original Objective:\n{task['objective']}",
+        f"Acceptance Criteria:\n{task['acceptance']}",
+        f"Specification / Prompt:\n{prompt_body}",
+        "Implementation Handoff Summary:\n" + json.dumps(handoff["body"], ensure_ascii=False, indent=2),
+        "Machine-Observed Workspace & Artifact Evidence:\n" + json.dumps(machine_evidence, ensure_ascii=False, indent=2),
+    ]
+    if proof_note:
+        sections.append(f"ResearchProof Ledger Check:\n{proof_note}")
+    sections.append(
+        "Examine strictly (read-only):\n"
+        "- Original specification vs actual produced artifacts.\n"
+        "- Mathematical assumptions, derivations, proofs, and edge cases.\n"
+        "- Numerical outputs, reproducibility, and potential counterexamples.\n"
+        "- Remaining limitations.\n\n"
+        "Return a JSON decision block at the end:\n"
+        "<<<ARO_REVIEW_JSON>>>\n"
+        '{"decision": "pass|fail|inconclusive", "note": "concise evidence-backed justification"}\n'
+        "<<<END_ARO_REVIEW_JSON>>>"
+    )
+    return "\n\n".join(sections)
+
+
+REVIEW_BLOCK_RE = re.compile(
+    r"<<<ARO_REVIEW_JSON>>>(.*?)<<<END_ARO_REVIEW_JSON>>>",
+    re.DOTALL,
+)
+
+
+def parse_review_verdict(raw_output: str) -> tuple[str, str]:
+    """Parse conservative verification verdict; ambiguous outputs yield 'inconclusive'."""
+    match = REVIEW_BLOCK_RE.search(raw_output or "")
+    if not match:
+        return "inconclusive", "Verification output lacked a structured <<<ARO_REVIEW_JSON>>> verdict; treated conservatively as inconclusive."
+    try:
+        parsed = json.loads(match.group(1))
+    except json.JSONDecodeError:
+        return "inconclusive", "Malformed <<<ARO_REVIEW_JSON>>> payload; treated conservatively as inconclusive."
+    if not isinstance(parsed, dict):
+        return "inconclusive", "Non-object review payload; treated conservatively as inconclusive."
+    decision = str(parsed.get("decision", "")).strip().casefold()
+    note = redact_sensitive(str(parsed.get("note", "")).strip())
+    if decision not in ("pass", "fail", "inconclusive") or not note:
+        return "inconclusive", "Incomplete review verdict fields; treated conservatively as inconclusive."
+    return decision, note[:500]

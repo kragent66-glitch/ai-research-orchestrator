@@ -1,0 +1,935 @@
+"""Additive SQLite state, leases, capacity cooldowns, and crash recovery.
+
+Keeps PRAGMA user_version = 1 and leaves v0.1/v0.2 tables untouched when unused.
+"""
+from __future__ import annotations
+
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+import json
+import os
+import socket
+import sqlite3
+import stat
+from typing import Any, Callable
+import uuid
+
+from .policy import DEFAULT_CAPABILITIES, DEFAULT_QUOTA_GROUPS, ExecutionPolicy, redact_sensitive
+from .store import ResearchError, Store, identity, now, task_id, timestamp
+
+
+RUNTIME_SCHEMA = """
+CREATE TABLE IF NOT EXISTS agent_configs(
+    name TEXT PRIMARY KEY,
+    adapter TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    quota_group TEXT NOT NULL,
+    capabilities_json TEXT NOT NULL DEFAULT '[]',
+    task_preferences_json TEXT NOT NULL DEFAULT '[]',
+    billing_mode TEXT NOT NULL DEFAULT 'subscription_only',
+    max_additional_spend REAL NOT NULL DEFAULT 0.0,
+    model TEXT,
+    config_json TEXT NOT NULL DEFAULT '{}',
+    updated TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS provider_capacity(
+    quota_group TEXT PRIMARY KEY,
+    status TEXT NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    unavailable_until TEXT,
+    consecutive_failures INTEGER NOT NULL DEFAULT 0,
+    last_error_class TEXT NOT NULL DEFAULT '',
+    last_checked TEXT NOT NULL,
+    updated TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS task_dependencies(
+    task TEXT NOT NULL REFERENCES tasks(id),
+    depends_on TEXT NOT NULL REFERENCES tasks(id),
+    PRIMARY KEY(task, depends_on),
+    CHECK(task != depends_on)
+);
+CREATE TABLE IF NOT EXISTS task_settings(
+    task TEXT PRIMARY KEY REFERENCES tasks(id),
+    priority INTEGER NOT NULL DEFAULT 50,
+    task_type TEXT NOT NULL DEFAULT 'general',
+    preferred_agents_json TEXT NOT NULL DEFAULT '[]',
+    max_attempts INTEGER NOT NULL DEFAULT 3,
+    review_required INTEGER NOT NULL DEFAULT 1,
+    review_cycles INTEGER NOT NULL DEFAULT 0,
+    max_review_cycles INTEGER NOT NULL DEFAULT 2,
+    needs_human_decision INTEGER NOT NULL DEFAULT 0,
+    human_decision_reason TEXT NOT NULL DEFAULT '',
+    updated TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS execution_runs(
+    id TEXT PRIMARY KEY,
+    status TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    ended_at TEXT,
+    deadline_at TEXT,
+    policy_json TEXT NOT NULL,
+    pid INTEGER,
+    host TEXT,
+    summary_json TEXT NOT NULL DEFAULT '{}',
+    updated TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS execution_attempts(
+    id TEXT PRIMARY KEY,
+    run_id TEXT REFERENCES execution_runs(id),
+    task TEXT NOT NULL REFERENCES tasks(id),
+    prompt_revision INTEGER NOT NULL,
+    role TEXT NOT NULL,
+    agent TEXT NOT NULL,
+    quota_group TEXT NOT NULL,
+    session_id TEXT,
+    status TEXT NOT NULL,
+    outcome TEXT,
+    exit_code INTEGER,
+    started_at TEXT NOT NULL,
+    ended_at TEXT,
+    duration_seconds REAL DEFAULT 0.0,
+    start_commit TEXT,
+    end_commit TEXT,
+    branch TEXT,
+    worktree_path TEXT,
+    billing_mode TEXT NOT NULL DEFAULT 'subscription',
+    estimated_additional_spend REAL NOT NULL DEFAULT 0.0,
+    error_summary TEXT NOT NULL DEFAULT '',
+    log_path TEXT,
+    review_handoff_id INTEGER
+);
+CREATE TABLE IF NOT EXISTS task_leases(
+    task TEXT PRIMARY KEY REFERENCES tasks(id),
+    run_id TEXT,
+    attempt_id TEXT NOT NULL,
+    worker_id TEXT NOT NULL,
+    pid INTEGER,
+    acquired_at TEXT NOT NULL,
+    heartbeat_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    worktree_path TEXT,
+    branch TEXT
+);
+CREATE TABLE IF NOT EXISTS checkpoints(
+    id TEXT PRIMARY KEY,
+    task TEXT NOT NULL REFERENCES tasks(id),
+    attempt_id TEXT REFERENCES execution_attempts(id),
+    prompt_revision INTEGER NOT NULL,
+    agent TEXT NOT NULL,
+    session_id TEXT,
+    source TEXT NOT NULL,
+    valid INTEGER NOT NULL DEFAULT 1,
+    machine_evidence_json TEXT NOT NULL DEFAULT '{}',
+    ai_report_json TEXT NOT NULL DEFAULT '{}',
+    continuation_prompt TEXT NOT NULL DEFAULT '',
+    created TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS run_controls(
+    id INTEGER PRIMARY KEY CHECK(id = 1),
+    state TEXT NOT NULL CHECK(state IN ('running', 'paused', 'stop_requested')),
+    requested_at TEXT NOT NULL,
+    reason TEXT NOT NULL DEFAULT ''
+);
+"""
+
+
+def utc_now_dt() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def iso_utc(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).isoformat(timespec="seconds")
+
+
+def parse_iso(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    ts = timestamp(value)
+    return datetime.fromisoformat(ts) if ts else None
+
+
+def ensure_runtime_schema(db: sqlite3.Connection) -> None:
+    """Create additive autonomous execution tables inside an open transaction."""
+    for stmt in RUNTIME_SCHEMA.split(";"):
+        if stmt.strip():
+            db.execute(stmt)
+    if not db.execute("SELECT 1 FROM run_controls WHERE id=1").fetchone():
+        db.execute(
+            "INSERT INTO run_controls(id, state, requested_at, reason) VALUES(1, 'running', ?, '')",
+            (now(),),
+        )
+
+
+def runtime_tables_present(db: sqlite3.Connection) -> bool:
+    row = db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='execution_runs'"
+    ).fetchone()
+    return row is not None
+
+
+@contextmanager
+def scheduler_lock(store: Store):
+    """Exclusive OS lock preventing concurrent schedulers in the same workspace."""
+    store._safe()
+    if not store.path.is_file():
+        raise ResearchError("Workspace not initialized; run research init")
+    lock_path = store.directory / "scheduler.lock"
+    if lock_path.is_symlink() or (lock_path.exists() and not lock_path.is_file()):
+        raise ResearchError("Unsafe scheduler lock file")
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ResearchError("Unsafe scheduler lock file")
+        try:
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise ResearchError("Another autonomous scheduler is already running in this workspace") from exc
+        yield
+    finally:
+        os.close(fd)
+
+
+def is_pid_alive(pid: int | None) -> bool:
+    """Check whether a local OS process is currently alive."""
+    if pid is None or pid <= 0:
+        return False
+    if os.name == "nt":
+        # Conservative fallback on Windows using standard library OpenProcess if available.
+        try:
+            import ctypes
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            handle = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+            if not handle:
+                return False
+            ctypes.windll.kernel32.CloseHandle(handle)
+            return True
+        except Exception:
+            return False
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def seed_default_agents(store: Store) -> list[dict[str, Any]]:
+    """Ensure default agent entries exist without overwriting user-configured rows."""
+    ts = now()
+    defaults = [
+        ("claude", "claude", 1, DEFAULT_QUOTA_GROUPS["claude"], list(DEFAULT_CAPABILITIES["claude"]), ["literature_review", "mathematical_analysis", "verification", "software_implementation"]),
+        ("codex", "codex", 1, DEFAULT_QUOTA_GROUPS["codex"], list(DEFAULT_CAPABILITIES["codex"]), ["software_implementation", "numerical_experiments", "verification"]),
+        ("antigravity", "antigravity", 0, DEFAULT_QUOTA_GROUPS["antigravity"], list(DEFAULT_CAPABILITIES["antigravity"]), []),
+        ("gemini", "gemini", 0, DEFAULT_QUOTA_GROUPS["gemini"], list(DEFAULT_CAPABILITIES["gemini"]), []),
+    ]
+    with store.transaction() as db:
+        ensure_runtime_schema(db)
+        for name, adapter, enabled, qg, caps, prefs in defaults:
+            db.execute(
+                """INSERT OR IGNORE INTO agent_configs(
+                    name, adapter, enabled, quota_group, capabilities_json, task_preferences_json,
+                    billing_mode, max_additional_spend, model, config_json, updated
+                ) VALUES(?,?,?,?,?,?, 'subscription_only', 0.0, NULL, '{}', ?)""",
+                (name, adapter, enabled, qg, json.dumps(caps), json.dumps(prefs), ts),
+            )
+            db.execute(
+                """INSERT OR IGNORE INTO provider_capacity(
+                    quota_group, status, reason, unavailable_until, consecutive_failures,
+                    last_error_class, last_checked, updated
+                ) VALUES(?, 'available', '', NULL, 0, '', ?, ?)""",
+                (qg, ts, ts),
+            )
+    return list_agent_configs(store)
+
+
+def list_agent_configs(store: Store) -> list[dict[str, Any]]:
+    with store.transaction() as db:
+        ensure_runtime_schema(db)
+        rows = db.execute("SELECT * FROM agent_configs ORDER BY name").fetchall()
+    result = []
+    for r in rows:
+        item = dict(r)
+        item["enabled"] = bool(item["enabled"])
+        item["capabilities"] = json.loads(item.pop("capabilities_json"))
+        item["task_preferences"] = json.loads(item.pop("task_preferences_json"))
+        item["config"] = json.loads(item.pop("config_json"))
+        result.append(item)
+    return result
+
+
+def configure_agent(
+    store: Store,
+    name: str,
+    *,
+    adapter: str | None = None,
+    enabled: bool | None = None,
+    quota_group: str | None = None,
+    capabilities: list[str] | None = None,
+    task_preferences: list[str] | None = None,
+    model: str | None = None,
+    billing_mode: str | None = None,
+    max_additional_spend: float | None = None,
+) -> dict[str, Any]:
+    seed_default_agents(store)
+    key = identity(name)
+    ts = now()
+    with store.transaction() as db:
+        row = db.execute("SELECT * FROM agent_configs WHERE name=?", (key,)).fetchone()
+        if row is None:
+            adp = adapter or key
+            qg = quota_group or DEFAULT_QUOTA_GROUPS.get(adp, f"{adp}-custom")
+            caps = capabilities if capabilities is not None else list(DEFAULT_CAPABILITIES.get(adp, ("software_implementation",)))
+            prefs = task_preferences or []
+            bm = billing_mode or "subscription_only"
+            spend = float(max_additional_spend if max_additional_spend is not None else 0.0)
+            if bm == "subscription_only" and spend != 0.0:
+                raise ResearchError("subscription_only agent config requires max_additional_spend = 0.0")
+            db.execute(
+                """INSERT INTO agent_configs(
+                    name, adapter, enabled, quota_group, capabilities_json, task_preferences_json,
+                    billing_mode, max_additional_spend, model, config_json, updated
+                ) VALUES(?,?,?,?,?,?,?,?,?, '{}', ?)""",
+                (key, adp, 1 if (enabled is None or enabled) else 0, qg, json.dumps(caps), json.dumps(prefs), bm, spend, model, ts),
+            )
+            db.execute(
+                """INSERT OR IGNORE INTO provider_capacity(
+                    quota_group, status, reason, unavailable_until, consecutive_failures,
+                    last_error_class, last_checked, updated
+                ) VALUES(?, 'available', '', NULL, 0, '', ?, ?)""",
+                (qg, ts, ts),
+            )
+        else:
+            item = dict(row)
+            new_adapter = adapter if adapter is not None else item["adapter"]
+            new_enabled = item["enabled"] if enabled is None else (1 if enabled else 0)
+            new_qg = quota_group if quota_group is not None else item["quota_group"]
+            new_caps = json.dumps(capabilities) if capabilities is not None else item["capabilities_json"]
+            new_prefs = json.dumps(task_preferences) if task_preferences is not None else item["task_preferences_json"]
+            new_model = model if model is not None else item["model"]
+            new_bm = billing_mode if billing_mode is not None else item["billing_mode"]
+            new_spend = float(max_additional_spend if max_additional_spend is not None else item["max_additional_spend"])
+            if new_bm == "subscription_only" and new_spend != 0.0:
+                raise ResearchError("subscription_only agent config requires max_additional_spend = 0.0")
+            db.execute(
+                """UPDATE agent_configs SET adapter=?, enabled=?, quota_group=?, capabilities_json=?,
+                    task_preferences_json=?, billing_mode=?, max_additional_spend=?, model=?, updated=? WHERE name=?""",
+                (new_adapter, new_enabled, new_qg, new_caps, new_prefs, new_bm, new_spend, new_model, ts, key),
+            )
+            db.execute(
+                """INSERT OR IGNORE INTO provider_capacity(
+                    quota_group, status, reason, unavailable_until, consecutive_failures,
+                    last_error_class, last_checked, updated
+                ) VALUES(?, 'available', '', NULL, 0, '', ?, ?)""",
+                (new_qg, ts, ts),
+            )
+    return next(a for a in list_agent_configs(store) if a["name"] == key)
+
+
+def add_dependency(store: Store, tid: str, depends_on: str) -> None:
+    tid, depends_on = task_id(tid), task_id(depends_on)
+    if tid == depends_on:
+        raise ResearchError("A task cannot depend on itself")
+    with store.transaction() as db:
+        ensure_runtime_schema(db)
+        Store.get(db, tid)
+        Store.get(db, depends_on)
+        # Check for cycles: ensure `tid` is not reachable backwards from `depends_on`.
+        visited = set()
+        stack = [depends_on]
+        while stack:
+            cur = stack.pop()
+            if cur == tid:
+                raise ResearchError(f"Dependency cycle detected: {tid} -> ... -> {depends_on}")
+            if cur in visited:
+                continue
+            visited.add(cur)
+            rows = db.execute("SELECT depends_on FROM task_dependencies WHERE task=?", (cur,)).fetchall()
+            stack.extend(r[0] for r in rows)
+        db.execute("INSERT OR IGNORE INTO task_dependencies(task, depends_on) VALUES(?,?)", (tid, depends_on))
+
+
+def remove_dependency(store: Store, tid: str, depends_on: str) -> None:
+    tid, depends_on = task_id(tid), task_id(depends_on)
+    with store.transaction() as db:
+        ensure_runtime_schema(db)
+        db.execute("DELETE FROM task_dependencies WHERE task=? AND depends_on=?", (tid, depends_on))
+
+
+def configure_task(
+    store: Store,
+    tid: str,
+    *,
+    priority: int | None = None,
+    task_type: str | None = None,
+    preferred_agents: list[str] | None = None,
+    max_attempts: int | None = None,
+    review_required: bool | None = None,
+    max_review_cycles: int | None = None,
+    needs_human_decision: bool | None = None,
+    human_decision_reason: str | None = None,
+) -> dict[str, Any]:
+    tid = task_id(tid)
+    ts = now()
+    with store.transaction() as db:
+        ensure_runtime_schema(db)
+        Store.get(db, tid)
+        row = db.execute("SELECT * FROM task_settings WHERE task=?", (tid,)).fetchone()
+        cur = dict(row) if row else {
+            "priority": 50,
+            "task_type": "general",
+            "preferred_agents_json": "[]",
+            "max_attempts": 3,
+            "review_required": 1,
+            "review_cycles": 0,
+            "max_review_cycles": 2,
+            "needs_human_decision": 0,
+            "human_decision_reason": "",
+        }
+        p = int(cur["priority"] if priority is None else priority)
+        tt = str(cur["task_type"] if task_type is None else task_type).strip() or "general"
+        pa = json.dumps([identity(a) for a in preferred_agents]) if preferred_agents is not None else cur["preferred_agents_json"]
+        ma = int(cur["max_attempts"] if max_attempts is None else max_attempts)
+        if ma < 1:
+            raise ResearchError("max_attempts must be at least 1")
+        rr = cur["review_required"] if review_required is None else (1 if review_required else 0)
+        mrc = int(cur["max_review_cycles"] if max_review_cycles is None else max_review_cycles)
+        if mrc < 0:
+            raise ResearchError("max_review_cycles must be non-negative")
+        nhd = cur["needs_human_decision"] if needs_human_decision is None else (1 if needs_human_decision else 0)
+        hdr = str(cur["human_decision_reason"] if human_decision_reason is None else redact_sensitive(human_decision_reason))
+        db.execute(
+            """INSERT INTO task_settings(
+                task, priority, task_type, preferred_agents_json, max_attempts, review_required,
+                review_cycles, max_review_cycles, needs_human_decision, human_decision_reason, updated
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(task) DO UPDATE SET
+                priority=excluded.priority, task_type=excluded.task_type,
+                preferred_agents_json=excluded.preferred_agents_json, max_attempts=excluded.max_attempts,
+                review_required=excluded.review_required, max_review_cycles=excluded.max_review_cycles,
+                needs_human_decision=excluded.needs_human_decision,
+                human_decision_reason=excluded.human_decision_reason, updated=excluded.updated""",
+            (tid, p, tt, pa, ma, rr, cur["review_cycles"], mrc, nhd, hdr, ts),
+        )
+        saved = dict(db.execute("SELECT * FROM task_settings WHERE task=?", (tid,)).fetchone())
+    saved["preferred_agents"] = json.loads(saved.pop("preferred_agents_json"))
+    saved["review_required"] = bool(saved["review_required"])
+    saved["needs_human_decision"] = bool(saved["needs_human_decision"])
+    return saved
+
+
+def increment_review_cycle(store: Store, tid: str) -> int:
+    tid = task_id(tid)
+    ts = now()
+    with store.transaction() as db:
+        ensure_runtime_schema(db)
+        row = db.execute("SELECT review_cycles FROM task_settings WHERE task=?", (tid,)).fetchone()
+        new_val = (int(row["review_cycles"]) if row else 0) + 1
+        db.execute(
+            """INSERT INTO task_settings(task, review_cycles, updated) VALUES(?,?,?)
+               ON CONFLICT(task) DO UPDATE SET review_cycles=?, updated=?""",
+            (tid, new_val, ts, new_val, ts),
+        )
+    return new_val
+
+
+def get_task_dependencies(store: Store) -> dict[str, list[str]]:
+    with store.transaction() as db:
+        ensure_runtime_schema(db)
+        rows = db.execute("SELECT task, depends_on FROM task_dependencies ORDER BY task, depends_on").fetchall()
+    deps: dict[str, list[str]] = {}
+    for r in rows:
+        deps.setdefault(r["task"], []).append(r["depends_on"])
+    return deps
+
+
+def get_task_settings_map(store: Store) -> dict[str, dict[str, Any]]:
+    with store.transaction() as db:
+        ensure_runtime_schema(db)
+        rows = db.execute("SELECT * FROM task_settings").fetchall()
+    out: dict[str, dict[str, Any]] = {}
+    for r in rows:
+        item = dict(r)
+        item["preferred_agents"] = json.loads(item.pop("preferred_agents_json"))
+        item["review_required"] = bool(item["review_required"])
+        item["needs_human_decision"] = bool(item["needs_human_decision"])
+        out[item["task"]] = item
+    return out
+
+
+def mark_quota_unavailable(
+    store: Store,
+    quota_group: str,
+    reason: str,
+    *,
+    unavailable_until: str | None,
+    error_class: str,
+    backoff_base: int = 300,
+    backoff_max: int = 3600,
+    now_dt: datetime | None = None,
+) -> dict[str, Any]:
+    ref = now_dt or utc_now_dt()
+    ts = iso_utc(ref)
+    with store.transaction() as db:
+        ensure_runtime_schema(db)
+        row = db.execute("SELECT consecutive_failures FROM provider_capacity WHERE quota_group=?", (quota_group,)).fetchone()
+        failures = (int(row["consecutive_failures"]) if row else 0) + 1
+        if unavailable_until:
+            until_iso = timestamp(unavailable_until)
+        else:
+            delay = min(backoff_max, backoff_base * (2 ** min(failures - 1, 6)))
+            until_iso = iso_utc(ref + timedelta(seconds=delay))
+        status = "auth_required" if error_class == "auth_required" else "cooldown"
+        if error_class == "auth_required":
+            until_iso = None
+        db.execute(
+            """INSERT INTO provider_capacity(
+                quota_group, status, reason, unavailable_until, consecutive_failures,
+                last_error_class, last_checked, updated
+            ) VALUES(?,?,?,?,?,?,?,?)
+            ON CONFLICT(quota_group) DO UPDATE SET
+                status=excluded.status, reason=excluded.reason,
+                unavailable_until=excluded.unavailable_until,
+                consecutive_failures=excluded.consecutive_failures,
+                last_error_class=excluded.last_error_class,
+                last_checked=excluded.last_checked, updated=excluded.updated""",
+            (quota_group, status, redact_sensitive(reason)[:500], until_iso, failures, error_class, ts, ts),
+        )
+        saved = dict(db.execute("SELECT * FROM provider_capacity WHERE quota_group=?", (quota_group,)).fetchone())
+    return saved
+
+
+def mark_quota_available(store: Store, quota_group: str, *, now_dt: datetime | None = None) -> None:
+    ts = iso_utc(now_dt or utc_now_dt())
+    with store.transaction() as db:
+        ensure_runtime_schema(db)
+        db.execute(
+            """INSERT INTO provider_capacity(
+                quota_group, status, reason, unavailable_until, consecutive_failures,
+                last_error_class, last_checked, updated
+            ) VALUES(?, 'available', '', NULL, 0, '', ?, ?)
+            ON CONFLICT(quota_group) DO UPDATE SET
+                status='available', reason='', unavailable_until=NULL,
+                consecutive_failures=0, last_error_class='',
+                last_checked=excluded.last_checked, updated=excluded.updated""",
+            (quota_group, ts, ts),
+        )
+
+
+def get_provider_capacity(store: Store, *, now_dt: datetime | None = None) -> dict[str, dict[str, Any]]:
+    ref = now_dt or utc_now_dt()
+    with store.transaction() as db:
+        ensure_runtime_schema(db)
+        rows = db.execute("SELECT * FROM provider_capacity ORDER BY quota_group").fetchall()
+        out: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            item = dict(r)
+            until = parse_iso(item["unavailable_until"])
+            if item["status"] == "cooldown" and until is not None and until <= ref:
+                # Reset expired cooldowns lazily on read.
+                ts = iso_utc(ref)
+                db.execute(
+                    "UPDATE provider_capacity SET status='available', reason='', unavailable_until=NULL, last_checked=?, updated=? WHERE quota_group=?",
+                    (ts, ts, item["quota_group"]),
+                )
+                item["status"] = "available"
+                item["reason"] = ""
+                item["unavailable_until"] = None
+            out[item["quota_group"]] = item
+        return out
+
+
+def set_run_control(store: Store, state: str, reason: str = "") -> dict[str, Any]:
+    if state not in ("running", "paused", "stop_requested"):
+        raise ResearchError(f"Invalid control state: {state}")
+    ts = now()
+    with store.transaction() as db:
+        ensure_runtime_schema(db)
+        db.execute(
+            "INSERT INTO run_controls(id, state, requested_at, reason) VALUES(1,?,?,?) "
+            "ON CONFLICT(id) DO UPDATE SET state=excluded.state, requested_at=excluded.requested_at, reason=excluded.reason",
+            (state, ts, redact_sensitive(reason)),
+        )
+        row = dict(db.execute("SELECT * FROM run_controls WHERE id=1").fetchone())
+    return row
+
+
+def get_run_control(store: Store) -> dict[str, Any]:
+    with store.transaction() as db:
+        ensure_runtime_schema(db)
+        return dict(db.execute("SELECT * FROM run_controls WHERE id=1").fetchone())
+
+
+def create_execution_run(store: Store, policy: ExecutionPolicy, deadline_at: str | None) -> str:
+    run_id = uuid.uuid4().hex[:12]
+    ts = now()
+    with store.transaction() as db:
+        ensure_runtime_schema(db)
+        db.execute(
+            """INSERT INTO execution_runs(
+                id, status, started_at, ended_at, deadline_at, policy_json, pid, host, summary_json, updated
+            ) VALUES(?, 'running', ?, NULL, ?, ?, ?, ?, '{}', ?)""",
+            (run_id, ts, deadline_at, json.dumps(policy.to_dict()), os.getpid(), socket.gethostname(), ts),
+        )
+    return run_id
+
+
+def finish_execution_run(store: Store, run_id: str, status: str, summary: dict[str, Any]) -> None:
+    ts = now()
+    with store.transaction() as db:
+        ensure_runtime_schema(db)
+        db.execute(
+            "UPDATE execution_runs SET status=?, ended_at=?, summary_json=?, updated=? WHERE id=?",
+            (status, ts, json.dumps(summary, ensure_ascii=False), ts, run_id),
+        )
+
+
+def acquire_lease(
+    store: Store,
+    tid: str,
+    run_id: str,
+    attempt_id: str,
+    worker_id: str,
+    *,
+    ttl_seconds: int,
+    worktree_path: str | None,
+    branch: str | None,
+    now_dt: datetime | None = None,
+) -> bool:
+    ref = now_dt or utc_now_dt()
+    ts = iso_utc(ref)
+    exp = iso_utc(ref + timedelta(seconds=ttl_seconds))
+    tid = task_id(tid)
+    with store.transaction() as db:
+        ensure_runtime_schema(db)
+        existing = db.execute("SELECT * FROM task_leases WHERE task=?", (tid,)).fetchone()
+        if existing is not None:
+            existing_exp = parse_iso(existing["expires_at"])
+            if existing_exp is not None and existing_exp > ref and is_pid_alive(existing["pid"]):
+                return False
+            db.execute("DELETE FROM task_leases WHERE task=?", (tid,))
+        db.execute(
+            """INSERT INTO task_leases(
+                task, run_id, attempt_id, worker_id, pid, acquired_at, heartbeat_at,
+                expires_at, worktree_path, branch
+            ) VALUES(?,?,?,?,?,?,?,?,?,?)""",
+            (tid, run_id, attempt_id, worker_id, os.getpid(), ts, ts, exp, worktree_path, branch),
+        )
+        return True
+
+
+def renew_lease(store: Store, tid: str, attempt_id: str, *, ttl_seconds: int, now_dt: datetime | None = None) -> bool:
+    ref = now_dt or utc_now_dt()
+    ts = iso_utc(ref)
+    exp = iso_utc(ref + timedelta(seconds=ttl_seconds))
+    with store.transaction() as db:
+        ensure_runtime_schema(db)
+        cur = db.execute(
+            "UPDATE task_leases SET heartbeat_at=?, expires_at=? WHERE task=? AND attempt_id=?",
+            (ts, exp, tid, attempt_id),
+        )
+        return cur.rowcount == 1
+
+
+def release_lease(store: Store, tid: str, attempt_id: str | None = None) -> None:
+    with store.transaction() as db:
+        ensure_runtime_schema(db)
+        if attempt_id is None:
+            db.execute("DELETE FROM task_leases WHERE task=?", (tid,))
+        else:
+            db.execute("DELETE FROM task_leases WHERE task=? AND attempt_id=?", (tid, attempt_id))
+
+
+def record_attempt_start(
+    store: Store,
+    *,
+    attempt_id: str,
+    run_id: str | None,
+    tid: str,
+    prompt_revision: int,
+    role: str,
+    agent: str,
+    quota_group: str,
+    start_commit: str | None,
+    branch: str | None,
+    worktree_path: str | None,
+    billing_mode: str,
+    log_path: str | None,
+) -> None:
+    with store.transaction() as db:
+        ensure_runtime_schema(db)
+        db.execute(
+            """INSERT INTO execution_attempts(
+                id, run_id, task, prompt_revision, role, agent, quota_group, session_id,
+                status, outcome, exit_code, started_at, ended_at, duration_seconds,
+                start_commit, end_commit, branch, worktree_path, billing_mode,
+                estimated_additional_spend, error_summary, log_path, review_handoff_id
+            ) VALUES(?,?,?,?,?,?,?,NULL,'running',NULL,NULL,?,NULL,0.0,?,NULL,?,?,?,0.0,'',?,NULL)""",
+            (attempt_id, run_id, tid, prompt_revision, role, agent, quota_group, now(), start_commit, branch, worktree_path, billing_mode, log_path),
+        )
+
+
+def record_attempt_finish(
+    store: Store,
+    *,
+    attempt_id: str,
+    status: str,
+    outcome: str,
+    exit_code: int | None,
+    duration_seconds: float,
+    session_id: str | None = None,
+    end_commit: str | None = None,
+    estimated_additional_spend: float = 0.0,
+    error_summary: str = "",
+    review_handoff_id: int | None = None,
+) -> None:
+    with store.transaction() as db:
+        ensure_runtime_schema(db)
+        db.execute(
+            """UPDATE execution_attempts SET
+                status=?, outcome=?, exit_code=?, ended_at=?, duration_seconds=?,
+                session_id=COALESCE(?, session_id), end_commit=?, estimated_additional_spend=?,
+                error_summary=?, review_handoff_id=?
+               WHERE id=?""",
+            (
+                status,
+                outcome,
+                exit_code,
+                now(),
+                round(float(duration_seconds), 3),
+                session_id,
+                end_commit,
+                float(estimated_additional_spend),
+                redact_sensitive(error_summary)[:500],
+                review_handoff_id,
+                attempt_id,
+            ),
+        )
+
+
+def save_checkpoint(
+    store: Store,
+    *,
+    tid: str,
+    attempt_id: str | None,
+    prompt_revision: int,
+    agent: str,
+    session_id: str | None,
+    source: str,
+    valid: bool,
+    machine_evidence: dict[str, Any],
+    ai_report: dict[str, Any],
+    continuation_prompt: str,
+) -> str:
+    cid = uuid.uuid4().hex[:12]
+    with store.transaction() as db:
+        ensure_runtime_schema(db)
+        db.execute(
+            """INSERT INTO checkpoints(
+                id, task, attempt_id, prompt_revision, agent, session_id, source, valid,
+                machine_evidence_json, ai_report_json, continuation_prompt, created
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                cid,
+                tid,
+                attempt_id,
+                prompt_revision,
+                agent,
+                session_id,
+                source,
+                1 if valid else 0,
+                json.dumps(machine_evidence, ensure_ascii=False),
+                json.dumps(ai_report, ensure_ascii=False),
+                continuation_prompt,
+                now(),
+            ),
+        )
+    return cid
+
+
+def latest_checkpoint(store: Store, tid: str, *, valid_only: bool = True) -> dict[str, Any] | None:
+    with store.transaction() as db:
+        ensure_runtime_schema(db)
+        sql = "SELECT * FROM checkpoints WHERE task=?"
+        if valid_only:
+            sql += " AND valid=1"
+        sql += " ORDER BY rowid DESC LIMIT 1"
+        row = db.execute(sql, (task_id(tid),)).fetchone()
+    if row is None:
+        return None
+    item = dict(row)
+    item["valid"] = bool(item["valid"])
+    item["machine_evidence"] = json.loads(item.pop("machine_evidence_json"))
+    item["ai_report"] = json.loads(item.pop("ai_report_json"))
+    return item
+
+
+def count_task_attempts(store: Store, tid: str, prompt_revision: int, *, role: str = "implement") -> int:
+    with store.transaction() as db:
+        ensure_runtime_schema(db)
+        row = db.execute(
+            "SELECT COUNT(*) FROM execution_attempts WHERE task=? AND prompt_revision=? AND role=?",
+            (task_id(tid), prompt_revision, role),
+        ).fetchone()
+        return int(row[0])
+
+
+def recover_stale_state(
+    store: Store,
+    *,
+    now_dt: datetime | None = None,
+    workspace_inspector: Callable[[str | None, str | None], dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Reconcile expired leases, dead scheduler runs, and stuck running tasks conservatively."""
+    ref = now_dt or utc_now_dt()
+    ts = iso_utc(ref)
+    actions: list[dict[str, Any]] = []
+
+    with store.transaction() as db:
+        ensure_runtime_schema(db)
+        # 1. Reconcile orphaned execution_runs whose OS process died.
+        for run in db.execute("SELECT * FROM execution_runs WHERE status='running'").fetchall():
+            if run["pid"] != os.getpid() and not is_pid_alive(run["pid"]):
+                db.execute(
+                    "UPDATE execution_runs SET status='interrupted', ended_at=?, updated=? WHERE id=?",
+                    (ts, ts, run["id"]),
+                )
+                actions.append({"type": "interrupted_run", "run_id": run["id"]})
+
+        # 2. Identify stale task leases (expired OR dead owning PID).
+        leases = [dict(r) for r in db.execute("SELECT * FROM task_leases").fetchall()]
+        for lease in leases:
+            exp = parse_iso(lease["expires_at"])
+            pid_alive = is_pid_alive(lease["pid"])
+            same_proc = lease["pid"] == os.getpid()
+            is_expired = exp is None or exp <= ref
+            if not is_expired and (pid_alive or same_proc):
+                continue
+
+            tid = lease["task"]
+            attempt_id = lease["attempt_id"]
+            attempt = db.execute("SELECT * FROM execution_attempts WHERE id=?", (attempt_id,)).fetchone()
+            task = Store.get(db, tid)
+
+            evidence = workspace_inspector(lease["worktree_path"], tid) if workspace_inspector else {
+                "worktree_path": lease["worktree_path"],
+                "branch": lease["branch"],
+                "recovered_by_scheduler": True,
+                "reason": "stale_lease_expired_or_dead_process",
+            }
+            if attempt is not None and attempt["status"] == "running":
+                db.execute(
+                    """UPDATE execution_attempts SET status='failed', outcome='interrupted_crash',
+                        ended_at=?, error_summary=? WHERE id=?""",
+                    (ts, "Recovered stale/abandoned worker lease after abrupt termination", attempt_id),
+                )
+
+            # Save a conservative crash-recovery checkpoint from machine evidence only.
+            cid = uuid.uuid4().hex[:12]
+            prompt_row = db.execute(
+                "SELECT body FROM prompts WHERE task=? AND revision=?", (tid, task["revision"])
+            ).fetchone()
+            prompt_body = prompt_row["body"] if prompt_row else task["objective"]
+            cont_prompt = (
+                f"Previous execution attempt ({attempt_id}) terminated unexpectedly without a final handoff.\n"
+                f"Inspect current workspace/branch artifacts and remaining requirements before continuing.\n"
+                f"Task objective:\n{prompt_body}"
+            )
+            agent_name = (attempt["agent"] if attempt is not None else task["owner"]) or "unknown"
+            db.execute(
+                """INSERT INTO checkpoints(
+                    id, task, attempt_id, prompt_revision, agent, session_id, source, valid,
+                    machine_evidence_json, ai_report_json, continuation_prompt, created
+                ) VALUES(?,?,?,?,?,?, 'crash_recovery', 1, ?, '{}', ?, ?)""",
+                (
+                    cid,
+                    tid,
+                    attempt_id,
+                    task["revision"],
+                    agent_name,
+                    attempt["session_id"] if attempt is not None else None,
+                    json.dumps(evidence, ensure_ascii=False),
+                    cont_prompt,
+                    ts,
+                ),
+            )
+
+            # If task row itself is still marked 'running', return it cleanly to 'waiting' via validated handoff.
+            if task["status"] == "running" and task["revision"] >= 1:
+                owner = task["owner"] or agent_name
+                handoff_body = {
+                    "agent": owner,
+                    "status": "waiting",
+                    "prompt_revision": task["revision"],
+                    "last_action": f"Scheduler recovered stale lease {lease['attempt_id']} (process no longer active).",
+                    "remaining_work": "Inspect machine-observed workspace changes and complete task requirements.",
+                    "continuation_prompt": cont_prompt,
+                    "expected_deliverables": task["acceptance"],
+                    "next_action": "Resume implementation from crash-recovery checkpoint",
+                    "blocker": "Previous worker terminated or lease expired before recording a handoff",
+                }
+                if lease["branch"]:
+                    handoff_body["branch"] = lease["branch"]
+                if lease["worktree_path"]:
+                    handoff_body["working_directory"] = lease["worktree_path"]
+                cur = db.execute(
+                    "INSERT INTO handoffs(task,revision,agent,body,created) VALUES(?,?,?,?,?)",
+                    (tid, task["revision"], owner, json.dumps(handoff_body, ensure_ascii=False), ts),
+                )
+                db.execute(
+                    "UPDATE tasks SET handoff_id=?, status='waiting', updated=? WHERE id=?",
+                    (cur.lastrowid, ts, tid),
+                )
+                Store.event(db, tid, "crash_recovered", {"attempt_id": attempt_id, "checkpoint_id": cid})
+
+            db.execute("DELETE FROM task_leases WHERE task=?", (tid,))
+            actions.append({"type": "recovered_stale_lease", "task": tid, "attempt_id": attempt_id, "checkpoint_id": cid})
+
+        # 3. Also recover orphaned 'running' tasks with unfinished autonomous attempts after scheduler crash.
+        running_tasks = [dict(r) for r in db.execute("SELECT * FROM tasks WHERE status='running'").fetchall()]
+        for task in running_tasks:
+            has_lease = db.execute("SELECT 1 FROM task_leases WHERE task=?", (task["id"],)).fetchone()
+            if has_lease or task["revision"] < 1:
+                continue
+            running_attempts = db.execute(
+                "SELECT id, branch, worktree_path FROM execution_attempts WHERE task=? AND status='running'",
+                (task["id"],),
+            ).fetchall()
+            if not running_attempts:
+                continue
+            for ra in running_attempts:
+                db.execute(
+                    "UPDATE execution_attempts SET status='failed', outcome='interrupted_crash', ended_at=?, error_summary=? WHERE id=?",
+                    (ts, "Scheduler recovered orphaned running attempt after restart", ra["id"]),
+                )
+            owner = task["owner"] or "scheduler-recovery"
+            handoff_body = {
+                "agent": owner,
+                "status": "waiting",
+                "prompt_revision": task["revision"],
+                "last_action": "Scheduler startup reconciled orphaned running task without an active worker lease.",
+                "remaining_work": "Verify workspace artifacts and continue pending work.",
+                "continuation_prompt": f"Orphaned running state reconciled on scheduler startup.\nObjective: {task['objective']}",
+                "expected_deliverables": task["acceptance"],
+                "next_action": "Resume execution after crash reconciliation",
+                "blocker": "Scheduler or worker exited while task was running",
+            }
+            cur = db.execute(
+                "INSERT INTO handoffs(task,revision,agent,body,created) VALUES(?,?,?,?,?)",
+                (task["id"], task["revision"], owner, json.dumps(handoff_body, ensure_ascii=False), ts),
+            )
+            db.execute(
+                "UPDATE tasks SET handoff_id=?, status='waiting', updated=? WHERE id=?",
+                (cur.lastrowid, ts, task["id"]),
+            )
+            Store.event(db, task["id"], "orphaned_task_recovered", {})
+            actions.append({"type": "recovered_orphaned_task", "task": task["id"]})
+
+    return actions

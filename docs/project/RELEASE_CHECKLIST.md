@@ -53,3 +53,13 @@ Annotated tag `v0.2.0` (`38a92cda56f151964ef9550020a7a139e3128227`) points to re
 > - **Release & packaging:** Added SPDX `MIT` metadata, updated Trusted Publishing workflow (`pypa/gh-action-pypi-publish` v1.14.3) with `reviewed_commit` and distribution checksum verification, verified `v0.1.0` backward compatibility, and completed disposable live GitHub API verification.
 >
 > **Note:** Alpha-stage software (`Development Status :: 3 - Alpha`). Use one authoritative local workspace per synchronized repository/alias.
+
+---
+
+## Upcoming `v0.3.0` Release Gates (`0.3.0.dev0` Active Track)
+
+- [x] Provider compatibility matrix ([provider-compatibility.md](../provider-compatibility.md)) verified.
+- [x] Deterministic autonomous scheduler, subscription-only billing preflight, failover, Git worktrees, crash recovery, and `overnight-report` implemented.
+- [x] Complete simulated failure suite + regression tests (`150/150` tests pass), synthetic nursing pilot (`examples/nursing_pilot_demo.py`), and bounded live `claude` + `codex` subscription smoke test pass.
+- [ ] Hosted cross-platform CI passes 7/7 on PR branch and `main`.
+- [ ] Explicit owner review & version bump `0.3.0.dev0` -> `0.3.0` prior to creating any `v0.3.0` tag or PyPI publish.

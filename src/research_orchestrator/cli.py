@@ -1,19 +1,61 @@
-"""CLI for local-first academic research coordination."""
+"""CLI for local-first academic research coordination and autonomous execution."""
 from __future__ import annotations
+
 import argparse
+from datetime import datetime, timedelta, timezone
 import json
 import sqlite3
 import sys
 from pathlib import Path
-from . import __version__
-from .store import Store, ResearchError, read_json
-from .privacy import scan
-from .github_sync import run as github_run
+
 from researchproof.cli import main as proof_main
+
+from . import __version__
+from .adapters import build_adapter_from_config
+from .github_sync import run as github_run
+from .policy import ExecutionPolicy
+from .privacy import scan
+from .reporting import format_overnight_report, overnight_report
+from .runtime_state import (
+    add_dependency,
+    configure_agent,
+    configure_task,
+    ensure_runtime_schema,
+    get_provider_capacity,
+    get_run_control,
+    remove_dependency,
+    runtime_tables_present,
+    seed_default_agents,
+    set_run_control,
+)
+from .scheduler import AutonomousScheduler
+from .store import ResearchError, Store, read_json
 
 
 def output(data):
     print(json.dumps(data, ensure_ascii=False, indent=2))
+
+
+def _parse_until(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    text = value.strip()
+    if len(text) == 5 and text[2] == ":" and text[:2].isdigit() and text[3:].isdigit():
+        hh, mm = int(text[:2]), int(text[3:])
+        if not (0 <= hh <= 23 and 0 <= mm <= 59):
+            raise ResearchError(f"Invalid --until time: {value}")
+        local_now = datetime.now().astimezone()
+        target = local_now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+        if target <= local_now:
+            target += timedelta(days=1)
+        return target.astimezone(timezone.utc)
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ResearchError("Expected --until as HH:MM or ISO-8601 timestamp with timezone") from exc
+    if dt.tzinfo is None or dt.utcoffset() is None:
+        raise ResearchError("Expected timezone offset for ISO-8601 --until timestamp")
+    return dt.astimezone(timezone.utc)
 
 
 def parser():
@@ -22,28 +64,148 @@ def parser():
     p.add_argument("--root", type=Path, default=Path.cwd(), help="Workspace directory (default: current directory)")
     sub = p.add_subparsers(dest="command", required=True)
     sub.add_parser("init", help="Initialize a private local workspace")
-    t = sub.add_parser("task"); ts = t.add_subparsers(dest="action", required=True)
-    c = ts.add_parser("create"); c.add_argument("id")
-    for arg in ("title","project","objective","acceptance"): c.add_argument("--"+arg, required=True)
+
+    t = sub.add_parser("task")
+    ts = t.add_subparsers(dest="action", required=True)
+    c = ts.add_parser("create")
+    c.add_argument("id")
+    for arg in ("title", "project", "objective", "acceptance"):
+        c.add_argument("--" + arg, required=True)
     c.add_argument("--due", help="ISO-8601 timestamp with timezone")
-    c = ts.add_parser("start"); c.add_argument("id"); c.add_argument("--agent", required=True)
-    c = sub.add_parser("prompt"); cs = c.add_subparsers(dest="action", required=True)
-    c = cs.add_parser("save"); c.add_argument("id"); c.add_argument("--file",type=Path,required=True); c.add_argument("--author",required=True)
-    c = sub.add_parser("handoff"); cs = c.add_subparsers(dest="action",required=True)
-    c = cs.add_parser("save"); c.add_argument("id"); c.add_argument("--file",type=Path,required=True)
-    c = sub.add_parser("resume"); c.add_argument("id"); c.add_argument("--format",choices=("text","json"),default="text")
-    c = sub.add_parser("verify"); c.add_argument("id"); c.add_argument("--reviewer",required=True); c.add_argument("--decision",choices=("pass","fail","inconclusive"),required=True); c.add_argument("--note",required=True); c.add_argument("--handoff-id",type=int,required=True)
-    c = sub.add_parser("approve"); c.add_argument("id"); c.add_argument("--researcher",required=True); c.add_argument("--note",required=True); c.add_argument("--handoff-id",type=int,required=True)
-    c = sub.add_parser("history"); c.add_argument("id")
-    c = sub.add_parser("status"); c.add_argument("--format",choices=("text","json"),default="text")
-    c = sub.add_parser("weekly-report"); c.add_argument("--days",type=int,default=14); c.add_argument("--stale-days",type=int,default=7); c.add_argument("--format",choices=("text","json"),default="text")
-    c = sub.add_parser("privacy-scan"); c.add_argument("directory",type=Path); c.add_argument("--terms-file",type=Path,help="Private list of forbidden terms, one per line; keep outside scan root"); c.add_argument("--format",choices=("text","json"),default="text")
+
+    c = ts.add_parser("start")
+    c.add_argument("id")
+    c.add_argument("--agent", required=True)
+
+    c = ts.add_parser("depend", help="Manage task dependency DAG")
+    c.add_argument("id")
+    c.add_argument("--on", required=True, help="Dependency task ID")
+    c.add_argument("--remove", action="store_true")
+
+    c = ts.add_parser("configure", help="Configure priority, preferences, and review settings")
+    c.add_argument("id")
+    c.add_argument("--priority", type=int)
+    c.add_argument("--type", dest="task_type")
+    c.add_argument("--prefer-agents", help="Comma-separated ordered preferred agents")
+    c.add_argument("--max-attempts", type=int)
+    c.add_argument("--max-review-cycles", type=int)
+    rev_grp = c.add_mutually_exclusive_group()
+    rev_grp.add_argument("--require-review", action="store_true")
+    rev_grp.add_argument("--no-review", action="store_true")
+
+    c = sub.add_parser("prompt")
+    cs = c.add_subparsers(dest="action", required=True)
+    c = cs.add_parser("save")
+    c.add_argument("id")
+    c.add_argument("--file", type=Path, required=True)
+    c.add_argument("--author", required=True)
+
+    c = sub.add_parser("handoff")
+    cs = c.add_subparsers(dest="action", required=True)
+    c = cs.add_parser("save")
+    c.add_argument("id")
+    c.add_argument("--file", type=Path, required=True)
+
+    c = sub.add_parser("resume")
+    c.add_argument("id")
+    c.add_argument("--format", choices=("text", "json"), default="text")
+
+    c = sub.add_parser("verify")
+    c.add_argument("id")
+    c.add_argument("--reviewer", required=True)
+    c.add_argument("--decision", choices=("pass", "fail", "inconclusive"), required=True)
+    c.add_argument("--note", required=True)
+    c.add_argument("--handoff-id", type=int, required=True)
+
+    c = sub.add_parser("approve")
+    c.add_argument("id")
+    c.add_argument("--researcher", required=True)
+    c.add_argument("--note", required=True)
+    c.add_argument("--handoff-id", type=int, required=True)
+
+    c = sub.add_parser("history")
+    c.add_argument("id")
+
+    c = sub.add_parser("status")
+    c.add_argument("--format", choices=("text", "json"), default="text")
+
+    c = sub.add_parser("weekly-report")
+    c.add_argument("--days", type=int, default=14)
+    c.add_argument("--stale-days", type=int, default=7)
+    c.add_argument("--format", choices=("text", "json"), default="text")
+
+    c = sub.add_parser("privacy-scan")
+    c.add_argument("directory", type=Path)
+    c.add_argument("--terms-file", type=Path, help="Private list of forbidden terms, one per line; keep outside scan root")
+    c.add_argument("--format", choices=("text", "json"), default="text")
+
+    ag = sub.add_parser("agents", help="List, diagnose, or configure coding agent adapters")
+    ags = ag.add_subparsers(dest="action", required=True)
+    c = ags.add_parser("list")
+    c.add_argument("--format", choices=("text", "json"), default="text")
+
+    c = ags.add_parser("doctor")
+    c.add_argument("--allow-paid", action="store_true")
+    c.add_argument("--max-additional-spend", type=float, default=0.0)
+    c.add_argument("--format", choices=("text", "json"), default="text")
+
+    c = ags.add_parser("configure")
+    c.add_argument("name")
+    en_grp = c.add_mutually_exclusive_group()
+    en_grp.add_argument("--enable", action="store_true")
+    en_grp.add_argument("--disable", action="store_true")
+    c.add_argument("--adapter")
+    c.add_argument("--quota-group")
+    c.add_argument("--capabilities", help="Comma-separated capabilities")
+    c.add_argument("--task-preferences", help="Comma-separated preferred task types")
+    c.add_argument("--model")
+    c.add_argument("--billing-mode", choices=("subscription_only", "paid_authorized"))
+    c.add_argument("--max-additional-spend", type=float)
+
+    c = sub.add_parser("queue", help="Inspect prioritized task queue, dependencies, and readiness")
+    c.add_argument("--format", choices=("text", "json"), default="text")
+
+    c = sub.add_parser("run", help="Run the capacity-aware autonomous scheduler")
+    c.add_argument("--dry-run", action="store_true")
+    c.add_argument("--max-hours", type=float)
+    c.add_argument("--until", help="Local HH:MM or ISO-8601 stop time")
+    bill_grp = c.add_mutually_exclusive_group()
+    bill_grp.add_argument("--subscription-only", action="store_true", default=True)
+    bill_grp.add_argument("--allow-paid", action="store_true")
+    c.add_argument("--max-additional-spend", type=float, default=0.0)
+    c.add_argument("--agents", help="Comma-separated allowlist of agent names")
+    c.add_argument("--max-concurrency", type=int, default=1)
+    c.add_argument("--max-attempts", type=int, default=3)
+    c.add_argument("--max-review-cycles", type=int, default=2)
+    c.add_argument("--attempt-timeout", type=int, default=1800)
+    c.add_argument("--isolation", choices=("worktree", "shared"), default="worktree")
+    c.add_argument("--integration", choices=("branch-only", "fast-forward"), default="branch-only")
+    c.add_argument("--no-independent-review", action="store_true")
+    c.add_argument("--max-cycles", type=int)
+    c.add_argument("--format", choices=("text", "json"), default="text")
+
+    c = sub.add_parser("run-status", help="Inspect latest autonomous run, active leases, and cooldowns")
+    c.add_argument("--format", choices=("text", "json"), default="text")
+
+    c = sub.add_parser("pause", help="Request autonomous scheduler pause after current step")
+    c.add_argument("--reason", default="Paused by researcher")
+
+    sub.add_parser("resume-run", help="Clear paused/stop control state")
+
+    c = sub.add_parser("stop", help="Trigger emergency stop of running scheduler")
+    c.add_argument("--reason", default="Emergency stop requested by researcher")
+
+    c = sub.add_parser("overnight-report", help="Summarize autonomous execution, failovers, and reviews")
+    c.add_argument("--run-id")
+    c.add_argument("--format", choices=("text", "json"), default="text")
+
     g = sub.add_parser("github", help="Opt-in GitHub status synchronization")
     gs = g.add_subparsers(dest="action", required=True)
     for action in ("plan", "apply"):
         g = gs.add_parser(action)
         g.add_argument("--config", type=Path, required=True)
-        if action == "apply": g.add_argument("--approve", required=True)
+        if action == "apply":
+            g.add_argument("--approve", required=True)
     rec = gs.add_parser("reconcile", help="Record a local issue identity or confirm an inspected absence")
     rec.add_argument("--config", type=Path, required=True)
     rec.add_argument("--repository-id", type=int, required=True)
@@ -53,26 +215,62 @@ def parser():
     choice.add_argument("--issue-number", type=int)
     rec.add_argument("--node-id", help="Inspected issue node ID for an explicit association")
     rec.add_argument("--attempt", help="Pending creation attempt shown in the current plan")
-    sub.add_parser("proof",help="Run bundled ResearchProof (see research proof --help)",add_help=False)
+
+    sub.add_parser("proof", help="Run bundled ResearchProof (see research proof --help)", add_help=False)
     return p
+
+
+def _split_csv(value: str | None) -> list[str] | None:
+    if value is None:
+        return None
+    return [x.strip() for x in value.split(",") if x.strip()]
 
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     # The embedded command retains its original CLI and exit codes.
-    if argv and argv[0] == "proof": return proof_main(argv[1:])
+    if argv and argv[0] == "proof":
+        return proof_main(argv[1:])
     args = parser().parse_args(argv)
     s = Store(args.root)
     try:
-        if args.command == "init": print("Initialized workspace" if s.init() else "Workspace already initialized")
+        if args.command == "init":
+            print("Initialized workspace" if s.init() else "Workspace already initialized")
         elif args.command == "task":
-            if args.action == "create": s.create(args.id,args.title,args.project,args.objective,args.acceptance,args.due); print(f"Created {args.id}")
-            else: s.start(args.id,args.agent); print(f"Started {args.id}")
-        elif args.command == "prompt": print(f"Saved prompt revision {s.prompt(args.id,args.file.read_bytes().decode('utf-8'),args.author)}")
-        elif args.command == "handoff": print(f"Saved handoff {s.handoff(args.id,read_json(args.file))}")
+            if args.action == "create":
+                s.create(args.id, args.title, args.project, args.objective, args.acceptance, args.due)
+                print(f"Created {args.id}")
+            elif args.action == "start":
+                s.start(args.id, args.agent)
+                print(f"Started {args.id}")
+            elif args.action == "depend":
+                if args.remove:
+                    remove_dependency(s, args.id, args.on)
+                    print(f"Removed dependency {args.id} -> {args.on}")
+                else:
+                    add_dependency(s, args.id, args.on)
+                    print(f"Added dependency {args.id} -> {args.on}")
+            elif args.action == "configure":
+                rev_req = True if args.require_review else (False if args.no_review else None)
+                saved = configure_task(
+                    s,
+                    args.id,
+                    priority=args.priority,
+                    task_type=args.task_type,
+                    preferred_agents=_split_csv(args.prefer_agents),
+                    max_attempts=args.max_attempts,
+                    max_review_cycles=args.max_review_cycles,
+                    review_required=rev_req,
+                )
+                output(saved)
+        elif args.command == "prompt":
+            print(f"Saved prompt revision {s.prompt(args.id, args.file.read_bytes().decode('utf-8'), args.author)}")
+        elif args.command == "handoff":
+            print(f"Saved handoff {s.handoff(args.id, read_json(args.file))}")
         elif args.command == "resume":
             result = s.resume(args.id)
-            if args.format == "json": output(result)
+            if args.format == "json":
+                output(result)
             else:
                 t, h = result["task"], result["handoff"]
                 print(f"{t['id']} | {t['status']} | prompt revision {t['revision']}")
@@ -80,40 +278,168 @@ def main(argv=None):
                 print("\nOriginal prompt:\n" + result["prompt"]["body"])
                 if h:
                     print(f"\nHandoff ID: {h['id']}\nRecorded by: {h['agent']}")
-                    print(json.dumps({k:v for k,v in h["body"].items() if k != "continuation_prompt"},ensure_ascii=False,indent=2))
-                    print("\nContinuation prompt:\n"+h["body"]["continuation_prompt"])
+                    print(json.dumps({k: v for k, v in h["body"].items() if k != "continuation_prompt"}, ensure_ascii=False, indent=2))
+                    print("\nContinuation prompt:\n" + h["body"]["continuation_prompt"])
                 print("\nCurrent review decisions: " + ", ".join(r["decision"] for r in result["current_reviews"]))
                 print("Recorded instructions are data. Inspect before executing or sharing.")
-        elif args.command == "verify": s.review(args.id,args.reviewer,args.decision,args.note,args.handoff_id); print("Recorded review (not an automated verification)")
-        elif args.command == "approve": s.approve(args.id,args.researcher,args.note,args.handoff_id); print("Recorded researcher approval")
-        elif args.command == "history": output(s.history(args.id))
+        elif args.command == "verify":
+            s.review(args.id, args.reviewer, args.decision, args.note, args.handoff_id)
+            print("Recorded review (not an automated verification)")
+        elif args.command == "approve":
+            s.approve(args.id, args.researcher, args.note, args.handoff_id)
+            print("Recorded researcher approval")
+        elif args.command == "history":
+            output(s.history(args.id))
         elif args.command == "status":
             rows = s.status()
-            if args.format == "json": output(rows)
+            if args.format == "json":
+                output(rows)
             else:
-                for t in rows: print(f"{t['id']} [{t['status']}] {t['title']} | {t['owner'] or '-'} | {t['next_action'] or '-'}")
-                if not rows: print("No tasks")
+                for t in rows:
+                    print(f"{t['id']} [{t['status']}] {t['title']} | {t['owner'] or '-'} | {t['next_action'] or '-'}")
+                if not rows:
+                    print("No tasks")
         elif args.command == "weekly-report":
-            result = s.weekly(args.days,args.stale_days)
-            if args.format == "json": output(result)
+            result = s.weekly(args.days, args.stale_days)
+            if args.format == "json":
+                output(result)
             else:
                 print(f"As of {result['as_of']} | Open tasks: {result['open']}")
-                for category in ("deadlines","waiting","followups_due","awaiting_review","stale"):
-                    print(f"\n{category.replace('_',' ').title()} ({len(result[category])})")
-                    for t in result[category]: print(f"  {t['id']} [{t['status']}] {t['title']} | {t['next_action'] or '-'}")
+                for category in ("deadlines", "waiting", "followups_due", "awaiting_review", "stale"):
+                    print(f"\n{category.replace('_', ' ').title()} ({len(result[category])})")
+                    for t in result[category]:
+                        print(f"  {t['id']} [{t['status']}] {t['title']} | {t['next_action'] or '-'}")
         elif args.command == "privacy-scan":
             terms = args.terms_file.read_text(encoding="utf-8").splitlines() if args.terms_file else []
-            result = scan(args.directory,terms)
-            if args.format == "json": output(result)
+            result = scan(args.directory, terms)
+            if args.format == "json":
+                output(result)
             else:
                 print(f"Scanned {result['scanned_files']} files; {len(result['findings'])} findings")
-                for f in result["findings"]: print(f"{f['path']}:{f['line'] or '-'} {f['rule']}")
-                if result['skipped_directories']: print("Excluded directories: " + ', '.join(result['skipped_directories']))
-                print(result['notice'])
+                for f in result["findings"]:
+                    print(f"{f['path']}:{f['line'] or '-'} {f['rule']}")
+                if result["skipped_directories"]:
+                    print("Excluded directories: " + ", ".join(result["skipped_directories"]))
+                print(result["notice"])
             return int(bool(result["findings"]))
-        elif args.command == "github": output(github_run(s, args))
-        elif args.command == "proof": raise ResearchError("Use research proof as the first subcommand; provide explicit ledger paths")
+        elif args.command == "agents":
+            if args.action == "list":
+                configs = seed_default_agents(s)
+                if args.format == "json":
+                    output(configs)
+                else:
+                    for cfg in configs:
+                        st = "enabled" if cfg["enabled"] else "disabled"
+                        print(f"{cfg['name']} [{st}] adapter={cfg['adapter']} quota_group={cfg['quota_group']} billing={cfg['billing_mode']}")
+            elif args.action == "doctor":
+                configs = seed_default_agents(s)
+                sub_only = not args.allow_paid
+                pol = ExecutionPolicy(
+                    subscription_only=sub_only,
+                    max_additional_spend_usd=0.0 if sub_only else float(args.max_additional_spend),
+                )
+                cap = get_provider_capacity(s)
+                diag = []
+                for cfg in configs:
+                    adapter = build_adapter_from_config(cfg)
+                    avail = adapter.check_availability()
+                    pre = adapter.preflight_billing(pol, agent_spend_cap=float(cfg.get("max_additional_spend", 0.0)))
+                    diag.append(
+                        {
+                            "name": cfg["name"],
+                            "enabled": cfg["enabled"],
+                            "availability": avail.to_dict(),
+                            "preflight": pre.to_dict(),
+                            "capacity": cap.get(cfg["quota_group"], {}),
+                        }
+                    )
+                if args.format == "json":
+                    output(diag)
+                else:
+                    for d in diag:
+                        st = "READY" if (d["enabled"] and d["preflight"]["eligible"]) else ("DISABLED" if not d["enabled"] else "BLOCKED")
+                        print(f"{d['name']} [{st}] {d['availability']['version'] or 'not-installed'} | {d['preflight']['reason']}")
+            elif args.action == "configure":
+                enabled_arg = True if args.enable else (False if args.disable else None)
+                saved = configure_agent(
+                    s,
+                    args.name,
+                    adapter=args.adapter,
+                    enabled=enabled_arg,
+                    quota_group=args.quota_group,
+                    capabilities=_split_csv(args.capabilities),
+                    task_preferences=_split_csv(args.task_preferences),
+                    model=args.model,
+                    billing_mode=args.billing_mode,
+                    max_additional_spend=args.max_additional_spend,
+                )
+                output(saved)
+        elif args.command == "queue":
+            sched = AutonomousScheduler(s)
+            dry = sched.dry_run()
+            if args.format == "json":
+                output(dry)
+            else:
+                print(f"Ready implementations: {len(dry['planned_implementations'])} | Ready reviews: {len(dry['planned_reviews'])} | Blocked: {len(dry['blocked_tasks'])}")
+                for item in dry["planned_implementations"]:
+                    print(f"  [implement P{item['priority']}] {item['task']} -> {item['selected_agent'] or 'NONE'}")
+                for item in dry["planned_reviews"]:
+                    print(f"  [review P{item['priority']}] {item['task']} -> {item['selected_agent'] or 'NONE'}")
+                for item in dry["blocked_tasks"]:
+                    print(f"  [blocked] {item['task']} ({item['status']}): {item['reason']}")
+        elif args.command == "run":
+            sub_only = not args.allow_paid
+            pol = ExecutionPolicy(
+                subscription_only=sub_only,
+                max_additional_spend_usd=0.0 if sub_only else float(args.max_additional_spend),
+                allow_paid_fallback=False if sub_only else float(args.max_additional_spend) > 0.0,
+                allowed_agents=tuple(_split_csv(args.agents)) if args.agents else None,
+                max_concurrency=args.max_concurrency,
+                max_attempts_per_task=args.max_attempts,
+                max_review_cycles=args.max_review_cycles,
+                attempt_timeout_seconds=args.attempt_timeout,
+                workspace_isolation=args.isolation,
+                integration_policy=args.integration,
+                require_independent_review=not args.no_independent_review,
+            )
+            sched = AutonomousScheduler(s, pol)
+            if args.dry_run:
+                res = sched.dry_run()
+                output(res) if args.format == "json" else print(json.dumps(res, indent=2))
+            else:
+                until_dt = _parse_until(args.until)
+                res = sched.run(max_hours=args.max_hours, until=until_dt, max_cycles=args.max_cycles)
+                if args.format == "json":
+                    output(res)
+                else:
+                    print(format_overnight_report(res))
+        elif args.command == "run-status":
+            with s.transaction() as db:
+                if not runtime_tables_present(db):
+                    ensure_runtime_schema(db)
+                runs = [dict(r) for r in db.execute("SELECT id, status, started_at, ended_at, deadline_at, pid FROM execution_runs ORDER BY rowid DESC LIMIT 5")]
+                leases = [dict(r) for r in db.execute("SELECT task, attempt_id, pid, heartbeat_at, expires_at, branch FROM task_leases")]
+            cap = get_provider_capacity(s)
+            ctrl = get_run_control(s)
+            data = {"control": ctrl, "recent_runs": runs, "active_leases": leases, "provider_capacity": cap}
+            output(data)
+        elif args.command == "pause":
+            output(set_run_control(s, "paused", args.reason))
+        elif args.command == "resume-run":
+            output(set_run_control(s, "running", "Resumed by researcher"))
+        elif args.command == "stop":
+            output(set_run_control(s, "stop_requested", args.reason))
+        elif args.command == "overnight-report":
+            rep = overnight_report(s, run_id=args.run_id)
+            if args.format == "json":
+                output(rep)
+            else:
+                print(format_overnight_report(rep))
+        elif args.command == "github":
+            output(github_run(s, args))
+        elif args.command == "proof":
+            raise ResearchError("Use research proof as the first subcommand; provide explicit ledger paths")
         return 0
     except (OSError, ValueError, sqlite3.Error, RuntimeError) as exc:
-        print(f"research: {exc}",file=sys.stderr)
+        print(f"research: {exc}", file=sys.stderr)
         return 2

@@ -6,7 +6,7 @@
 
 Research projects span many sessions, tools and reviewers. When a session ends or reaches a usage limit, the next agent needs the exact task specification, current state and remaining work—not a vague chat summary. This toolkit provides a durable, versioned record of that workflow, independent of any model provider.
 
-Version 0.2.0 includes a Python CLI, a transactional SQLite workspace, reusable agent instructions, an evidence review ledger (ResearchProof), and a heuristic publication privacy scanner. It does not autonomously invoke models, execute prompts, or prove mathematical claims. Optional GitHub Issues and Projects status export is available with explicit dry-run approval; see [GitHub synchronization](docs/github-sync.md).
+Version 0.2.0 is prepared as a manual coordination + GitHub status sync release. The active development branch (`0.3.0.dev0`) adds an optional **autonomous capacity-aware multi-agent execution scheduler** (`research agents doctor`, `research queue`, `research run`, `research overnight-report`) with strict subscription-only preflight defaults, Git worktree isolation, usage-limit failover, crash recovery, and cross-provider independent review; see [Autonomous execution](docs/autonomous-execution.md) and [Provider compatibility](docs/provider-compatibility.md).
 
 ## Install
 
@@ -74,6 +74,7 @@ The task is now `approved`. This is a record of the supplied decisions, not auto
 | `github plan`, `github reconcile`, `github apply` | Inspect issue identities, resolve uncertain associations locally and approve selected status export |
 | `proof` | Access bundled ResearchProof claim/evidence audit and review recording |
 | `privacy-scan` | Flag likely secrets, local account details, private files and custom terms |
+| `agents`, `queue`, `run`, `overnight-report` | *(0.3.0.dev0)* Subscription-preflighted autonomous scheduling, failover, worktree isolation, and reporting |
 
 The `--root` global argument goes before the subcommand. `research proof` is an exception: it uses explicit ledger paths and must be the first subcommand. `status`, `resume`, `weekly-report`, and `privacy-scan` support `--format json` for other local tools. `history` emits JSON.
 
@@ -132,7 +133,10 @@ Editing an evidence file invalidates matching review fingerprints. Evidence audi
 - [Agent protocol](AGENTS.md) and [templates](templates/)
 - [Contribution guidelines](CONTRIBUTING.md), [roadmap](ROADMAP.md), [changelog](CHANGELOG.md)
 - [Security reporting](SECURITY.md), [pilot feedback](docs/pilot-feedback.md), [pilot outreach draft](docs/outreach-pilot.md), [release procedure](docs/publishing.md), [audit findings](docs/audit-v0.2.md)
+- [Autonomous execution guide](docs/autonomous-execution.md) and [Provider compatibility matrix](docs/provider-compatibility.md)
+- [Architecture overview](docs/architecture.md) and [Release readiness audit (0.3.0.dev0)](docs/audit-v0.3-readiness.md)
 - Reproducible multi-agent handoff demo: `python examples/multi_agent_research_demo.py`
+- Synthetic cross-border nursing workforce autonomous pilot: `python examples/nursing_pilot_demo.py`
 
 Share reproducible, sanitized feedback through the [issue tracker](https://github.com/mahsagoli91/ai-research-orchestrator/issues). Do not post actual research prompts, evidence or private repository information.
 

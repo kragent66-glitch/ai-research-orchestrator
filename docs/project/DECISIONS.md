@@ -27,3 +27,15 @@
 7. **Promote release version to regular `0.2.0` and preserve `v0.2.0a1` as unpublished checkpoint**
    - *Context:* All 13 audit findings are resolved, 126/126 unit tests and 7/7 hosted CI pass, live GitHub REST/GraphQL integration testing passed without software defects, clean-room packaging & `v0.1.0` compatibility passed, and `0.1.0` already established `0.x.y` versioning under `Development Status :: 3 - Alpha` without publishing an intermediate prerelease.
    - *Decision:* Bump package version to `0.2.0`, preserve `v0.2.0a1` (`8df3c2a` -> `ce85651`) as an unpublished historical checkpoint tag, sanitize private test-resource identifiers from public records, and prepare `v0.2.0` for owner-triggered PyPI publication.
+
+8. **Additive SQLite runtime schema keeping `PRAGMA user_version = 1`**
+   - *Context:* `v0.1.0` and `v0.2.0` assert `PRAGMA user_version == 1` in `Store.transaction()`.
+   - *Decision:* Create autonomous scheduler tables (`agent_configs`, `provider_capacity`, `task_dependencies`, `task_settings`, `execution_runs`, `execution_attempts`, `task_leases`, `checkpoints`, `run_controls`) lazily with `CREATE TABLE IF NOT EXISTS` in `runtime_state.py`, maintaining 100% backward compatibility with existing `v0.1.0`/`v0.2.0` workspaces.
+
+9. **Subscription-only fail-closed policy & disabled-by-default Google CLI adapters (`0.3.0.dev0`)**
+   - *Context:* Unattended overnight execution must not silently trigger metered API charges, `--bare` API-only modes, or consumer ToS polling violations.
+   - *Decision:* Default `ExecutionPolicy` to `subscription_only=True` (`max_additional_spend_usd=0.0`), reject conflicting API/cloud environment variables, strip personal emails/org IDs/paths in memory, keep `antigravity` (`agy`) and `gemini` disabled by default until locally installed/verified, and clearly disclose server-side overage credit limits in preflight & overnight reports.
+
+10. **Strict separation of machine-observed state, AI reports, and human scientific approval**
+    - *Context:* Abrupt terminations, invalid checkpoints, or empty exit-0 responses can otherwise masquerade as completed research.
+    - *Decision:* Reject malformed checkpoint blocks (`valid=0`), reconcile stale leases into conservative `crash_recovery` checkpoints from machine-observed Git/file evidence, never overwrite conflicting branches automatically, and never invoke `Store.approve()` from the autonomous scheduler.

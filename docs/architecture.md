@@ -7,8 +7,15 @@ AI Research Orchestrator is a zero-dependency Python 3.10+ package split into tw
 ```
 src/
 ├── research_orchestrator/
-│   ├── cli.py          # Argparse entrypoint; dispatches core, privacy, github, and proof subcommands
+│   ├── cli.py          # Argparse entrypoint; dispatches core, autonomous, privacy, github, and proof commands
 │   ├── store.py        # Transactional SQLite workspace (.research/state.sqlite3) and Git ignore guard
+│   ├── policy.py       # Subscription-only execution policy, conflicting env detection, and PII redaction
+│   ├── runtime_state.py# Additive SQLite scheduler tables, task DAG, leases, capacity cooldowns, crash recovery
+│   ├── adapters.py     # Claude/Codex/guarded Google adapters, streaming subprocess runner, error classifiers
+│   ├── isolation.py    # Git worktree/branch management, snapshot preservation, and conflict detection
+│   ├── checkpoint.py   # Machine-evidence vs AI-report checkpoint extraction and verification prompts
+│   ├── scheduler.py    # Deterministic capacity-aware scheduling, failover, and bounded review loop
+│   ├── reporting.py    # Overnight report synthesis without fabricated quota or completion claims
 │   ├── privacy.py      # Heuristic publication scanner (secrets, user paths, emails, DB companions)
 │   ├── github_state.py # OS file lock (github-sync.lock) and local github_issues association table
 │   └── github_sync.py  # Opt-in one-way GitHub REST + GraphQL status exporter with SHA-256 approval digests

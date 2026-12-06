@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.0.dev0 — Unreleased (Autonomous Execution Milestones A–G)
+
+- **Autonomous Capacity-Aware Scheduler (`scheduler.py`, `runtime_state.py`):** Deterministic Python scheduler using additive SQLite tables while preserving `PRAGMA user_version=1` compatibility with `v0.1.0` and `v0.2.0` workspaces. Supports dependency DAGs (`task depend`), task priorities/preferences (`task configure`), exclusive leases with heartbeats, bounded cooldown waiting, and `run-status` / `pause` / `resume-run` / `stop` controls.
+- **Agent Adapters & Subscription-Only Policy (`adapters.py`, `policy.py`):** Implemented `ClaudeCodeAdapter` and `CodexAdapter` with billing-mode preflight, conflicting API env-var rejection, zero-spend default policy (`max_additional_spend_usd = 0.0`), in-memory PII/credential redaction, streaming NDJSON/JSONL runners, conservative failure classification, and guarded disabled-by-default `AntigravityAdapter` and `GeminiCLIAdapter`.
+- **Failover, Crash Recovery & Isolation (`isolation.py`, `checkpoint.py`, `reporting.py`):** Added Git worktree isolation (`aro/<task_id>`), uncommitted patch preservation, branch conflict escalation (never silently overwriting), separated machine-observed vs. AI-reported checkpoints, ResearchProof ledger inspection during independent verification, bounded rework cycles, and `overnight-report`.
+- **Documentation, Tests & Synthetic Pilot:** Added [Provider compatibility matrix](docs/provider-compatibility.md), [Autonomous execution guide](docs/autonomous-execution.md), [v0.3 release-readiness audit](docs/audit-v0.3-readiness.md), [examples/nursing_pilot_demo.py](examples/nursing_pilot_demo.py), and unit/scheduler regression suites (`tests/test_adapters.py`, `tests/test_scheduler.py`).
+
+
 ## 0.2.0 — 2026-12-06
 
 - Optional one-way status export to explicitly allowed GitHub repositories and ProjectV2 boards.
