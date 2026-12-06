@@ -278,6 +278,13 @@ class WorkflowTests(unittest.TestCase):
         except (OSError,NotImplementedError): self.skipTest('symlinks unavailable')
         with self.assertRaises(ResearchError): Store(other).init()
 
+    def test_multi_agent_research_demo_runs(self):
+        demo = Path(__file__).resolve().parents[1] / "examples" / "multi_agent_research_demo.py"
+        if not demo.is_file():
+            self.skipTest("examples/multi_agent_research_demo.py not present")
+        result = subprocess.run([sys.executable, str(demo)], capture_output=True, text=True, check=True)
+        self.assertIn("Multi-agent synthetic research demonstration passed.", result.stdout)
+
 
 class PrivacyTests(unittest.TestCase):
     def setUp(self):

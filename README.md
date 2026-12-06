@@ -124,13 +124,15 @@ Editing an evidence file invalidates matching review fingerprints. Evidence audi
 
 ## Documentation and development
 
-- [Workflow and handoff reference](docs/workflow.md)
+- [Five-minute researcher quick start](docs/quickstart.md) and [Multi-agent onboarding](docs/agent-onboarding.md)
+- [Workflow and handoff reference](docs/workflow.md) and [Architecture overview](docs/architecture.md)
 - [ResearchProof](docs/researchproof.md)
 - [Optional GitHub integration](docs/github-sync.md)
-- [Privacy and publication checklist](docs/privacy.md)
+- [Privacy and publication checklist](docs/privacy.md) and [Troubleshooting](docs/troubleshooting.md)
 - [Agent protocol](AGENTS.md) and [templates](templates/)
 - [Contribution guidelines](CONTRIBUTING.md), [roadmap](ROADMAP.md), [changelog](CHANGELOG.md)
-- [Security reporting](SECURITY.md), [pilot feedback](docs/pilot-feedback.md), [release procedure](docs/publishing.md), [audit findings](docs/audit-v0.2.md)
+- [Security reporting](SECURITY.md), [pilot feedback](docs/pilot-feedback.md), [pilot outreach draft](docs/outreach-pilot.md), [release procedure](docs/publishing.md), [audit findings](docs/audit-v0.2.md)
+- Reproducible multi-agent handoff demo: `python examples/multi_agent_research_demo.py`
 
 Share reproducible, sanitized feedback through the [issue tracker](https://github.com/mahsagoli91/ai-research-orchestrator/issues). Do not post actual research prompts, evidence or private repository information.
 
