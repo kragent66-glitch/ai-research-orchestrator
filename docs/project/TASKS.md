@@ -16,6 +16,7 @@
 - [ ] Create annotated `v0.2.0a1` tag, GitHub prerelease, and run `Publish to PyPI` workflow after explicit publication authorization.
 
 ## Active / Next
-- [ ] Close obsolete Issue #2 (`v0.1.0` release checklist) and update Issue #4 (`v0.2` GitHub sync).
-- [ ] Open well-scoped post-v0.2 GitHub issues for `research doctor`, evidence-linked `approve`, computational experiment manifest example, and CLI ergonomics.
-- [ ] Publish researcher onboarding, troubleshooting, architecture, multi-agent demo, and outreach draft in a clean follow-up PR targeting `feature/github-sync-v0.2`.
+- [x] Close obsolete Issue #2 (`v0.1.0` release checklist) and update Issue #4 (`v0.2` GitHub sync).
+- [x] Open well-scoped post-v0.2 GitHub issues (#7–#10) for `research doctor`, evidence-linked `approve`, computational experiment manifest example, and CLI ergonomics.
+- [x] Publish researcher onboarding, troubleshooting, architecture, multi-agent demo, and outreach draft in follow-up [PR #11](https://github.com/mahsagoli91/ai-research-orchestrator/pull/11) targeting `feature/github-sync-v0.2`.
+- [ ] Review and merge PR #11 into `feature/github-sync-v0.2` if desired before or after the disposable live GitHub test.

@@ -10,16 +10,27 @@
 | Item | State | Reference | Notes |
 |---|---|---|---|
 | `main` | Clean, matches `origin/main` | `995cb35` (`v0.1.0`) | Published v0.1.0 release |
-| `feature/github-sync-v0.2` | Active development branch (PR #5) | `c57ddd4` (+ pending project-management docs commit) | Holds v0.2 GitHub sync + integrated PR #6 audit fixes |
-| `audit/v0.2-release-review` | Merged via PR #6 | `0a2065f` | PR #6 marked ready and merged into `feature/github-sync-v0.2` after 7/7 CI pass |
+| `feature/github-sync-v0.2` | Active development branch (PR #5) | `e592327` (+ updated records) | Holds v0.2 GitHub sync, integrated PR #6 audit fixes, and `docs/project/` |
+| `audit/v0.2-release-review` | Merged via PR #6 | `0a2065f` | PR #6 marked ready and merged into `feature/github-sync-v0.2` (`c57ddd4`) after 7/7 CI pass |
+| `docs/researcher-onboarding-and-adoption` | Open PR #11 -> `feature/github-sync-v0.2` | `bfbd60f` | Adds researcher quickstart, multi-agent onboarding, troubleshooting, architecture, outreach draft, issue templates, and `examples/multi_agent_research_demo.py` (126/126 tests; 7/7 CI pass) |
 | PR #5 (`feature/github-sync-v0.2` -> `main`) | **Open (Held on live-test gate)** | [PR #5](https://github.com/mahsagoli91/ai-research-orchestrator/pull/5) | Do not merge into `main` until authorized disposable live GitHub test passes |
+
+## GitHub Issues
+
+- **Closed:** [#2](https://github.com/mahsagoli91/ai-research-orchestrator/issues/2) (`v0.1.0` release checklist completed)
+- **Open (v0.2 / Pilot):** [#3](https://github.com/mahsagoli91/ai-research-orchestrator/issues/3) (pilot feedback), [#4](https://github.com/mahsagoli91/ai-research-orchestrator/issues/4) (v0.2 GitHub sync — updated with audit/CI/packaging status)
+- **Open (Post-v0.2 Roadmap / Good First Issues):** [#7](https://github.com/mahsagoli91/ai-research-orchestrator/issues/7) (`research doctor`), [#8](https://github.com/mahsagoli91/ai-research-orchestrator/issues/8) (v0.3 proof-gated `approve`), [#9](https://github.com/mahsagoli91/ai-research-orchestrator/issues/9) (reproducible computational experiment manifest example), [#10](https://github.com/mahsagoli91/ai-research-orchestrator/issues/10) (CLI ergonomics)
 
 ## Verified Checks (as of `c57ddd4`)
 
 - **Local Unit Tests:** 125/125 passed (`PYTHONPATH=src .venv/bin/python -m unittest discover -s tests -v`), including HTTP/GraphQL Projects V2 round-trip, `NoRedirect`, and `MAX_BYTES` response-limit tests.
 - **Synthetic End-to-End Demo:** `examples/demo.py` passed.
 - **Privacy Scan:** `research privacy-scan` on clean source export scanned 57 files with 0 findings.
-- **Hosted CI (`audit/v0.2-release-review` @ `0a2065f`):** 7/7 jobs passed on both `pull_request` (run `47673535204`) and `push` (run `47673529634`) across `ubuntu-latest`, `windows-latest`, `macos-latest` (`3.10`, `3.12`) and `package`.
+- **Hosted CI:**
+  - `audit/v0.2-release-review` @ `0a2065f`: 7/7 jobs passed (`47673535204` PR, `47673529634` push).
+  - `feature/github-sync-v0.2` @ `c57ddd4`: 7/7 jobs passed (`47673700412` PR, `47673696123` push).
+  - `feature/github-sync-v0.2` @ `e592327`: 7/7 jobs passed (`47673912675` PR, `47673907713` push).
+  - `docs/researcher-onboarding-and-adoption` @ `bfbd60f` (PR #11): 7/7 jobs passed (`47674286303` PR, `47674281457` push).
 - **Clean-Room Packaging & Compatibility (`c57ddd4`):**
   - `python -m build` + `twine check --strict dist/*` passed (`0.2.0a1` wheel: 17 members, SPDX `MIT`, `LICENSE` + `NOTICE.md`).
   - Rebuilding wheel from sdist produced identical member names and uncompressed bytes.
