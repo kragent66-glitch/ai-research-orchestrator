@@ -66,3 +66,7 @@ The store, proof ledger and network adapter have separate responsibilities and n
 ## Evidence and disposition
 
 [Tests](TEST_REPORT.md) · [REST and GraphQL verification](GITHUB_API_COMPATIBILITY.md) · [Security and privacy](SECURITY_AND_PRIVACY_REPORT.md) · [Packaging and publishing](PACKAGING_AND_RELEASE_REPORT.md) · [Live test procedure](LIVE_INTEGRATION_TEST_PLAN.md) · [Changes](CHANGELOG_AUDIT.md) · [Open gates](BLOCKERS.md) · [Release decision](RELEASE_READINESS.md)
+
+## Second-pass verification (2026-12-06)
+
+Independent code and test verification on 2026-12-06 confirmed all thirteen findings (A01–A13) on `audit/v0.2-release-review`, added HTTP/GraphQL Projects V2 round-trip, redirect-refusal, and response-size-limit regression tests in `tests/test_github_sync.py`, updated `CHANGELOG.md`, and verified via read-only GitHub API inspection that the `pypi` deployment environment currently has empty `protection_rules` and `deployment_branch_policy: null` (requiring owner hardening before PyPI publication).

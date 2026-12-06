@@ -13,7 +13,7 @@ from unittest.mock import patch
 from research_orchestrator.cli import main
 from research_orchestrator.store import Store, ResearchError
 from research_orchestrator.github_sync import (
-    GitHub, STATES, apply, body, config, marker, plan, reconcile, title,
+    GitHub, MAX_BYTES, NoRedirect, STATES, apply, body, config, marker, plan, reconcile, title,
 )
 
 from research_orchestrator.github_state import associations
@@ -288,6 +288,68 @@ class SyncTest(SyncFixture):
         writes = [(method, path, payload) for method, path, payload in observed if method != "GET"]
         self.assertEqual(writes, [("POST", "/repos/" + REPO + "/issues",
                                    {"title": title(ALIAS), "body": body(ALIAS, "ready")})])
+
+    def test_projects_round_trip_through_http_transport(self):
+        self.project_config()
+        fake = self.gh
+        observed = []
+        class Opener:
+            def open(self, req, timeout):
+                method, path = req.get_method(), req.selector
+                headers = {k.casefold(): v for k, v in req.header_items()}
+                self.test_headers(headers)
+                payload = json.loads(req.data) if req.data is not None else None
+                observed.append((method, path, payload))
+                if path == "/graphql":
+                    q = payload["query"]
+                    vars_ = payload["variables"]
+                    if "fields(" in q:
+                        data = {"data": {"node": {
+                            "__typename": "ProjectV2", "id": vars_["id"], "public": False,
+                            "fields": {"nodes": [{"id": "F_1", "name": "Research status",
+                                                  "options": [{"id": "O_" + s, "name": s} for s in STATES]}],
+                                       "pageInfo": {"hasNextPage": False, "endCursor": None}},
+                        }}}
+                    elif "items(" in q:
+                        data = {"data": {"node": {"items": {
+                            "nodes": [{"id": m["id"], "isArchived": m["archived"],
+                                       "content": {"id": m["issue"]},
+                                       "fieldValueByName": {"optionId": "O_" + m["option"]} if m["option"] else None}
+                                      for m in fake.members],
+                            "pageInfo": {"hasNextPage": False, "endCursor": None},
+                        }}}}
+                    elif "addProjectV2ItemById" in q:
+                        item_id = fake.add_item(vars_["project"], vars_["issue"])
+                        data = {"data": {"addProjectV2ItemById": {"item": {"id": item_id}}}}
+                    else:
+                        opt = vars_["option"].removeprefix("O_")
+                        fake.set_option(vars_["project"], vars_["item"], vars_["field"], opt)
+                        data = {"data": {"updateProjectV2ItemFieldValue": {"projectV2Item": {"id": vars_["item"]}}}}
+                elif method == "GET" and "?" in path:
+                    data = fake.issues(REPO)
+                else:
+                    data = fake.request(method, path, payload)
+                return io.BytesIO(json.dumps(data).encode())
+
+            @staticmethod
+            def test_headers(headers):
+                assert headers["authorization"] == "Bearer dummy"
+                assert headers["x-github-api-version"] == "2022-11-28"
+
+        transport = GitHub(token="dummy", opener=Opener())
+        first = plan(self.store, self.c, transport)
+        self.assertEqual(first["entries"][0]["project_action"], "add_and_set")
+        apply(self.store, self.c, transport, first["approval"])
+        self.store.start("T1", "SECRET AGENT")
+        second = plan(self.store, self.c, transport)
+        apply(self.store, self.c, transport, second["approval"])
+        third = plan(self.store, self.c, transport)
+        self.assertEqual(third["entries"][0]["issue_action"], "none")
+        self.assertEqual(third["entries"][0]["project_action"], "none")
+        apply(self.store, self.c, transport, third["approval"])
+        self.assertEqual(fake.members[0]["option"], "running")
+        self.assertNotIn("SECRET", json.dumps(observed))
+        self.assertNotIn('"T1"', json.dumps(observed))
 
     def test_public_project_requires_opt_in(self):
         self.project_config()
@@ -680,6 +742,26 @@ class TransportTest(unittest.TestCase):
         with patch.object(gh, "graphql", return_value={"node": node}) as gql:
             self.assertEqual(gh.items(p), [{"id": "PI_1", "issue": "I_1", "archived": False, "option": "O_ready"}])
             self.assertIn("archivedStates:[ARCHIVED,NOT_ARCHIVED]", gql.call_args.args[0])
+
+    def test_redirect_is_refused(self):
+        import urllib.request
+        handler = NoRedirect()
+        req = urllib.request.Request("https://api.github.com/repos/example/synthetic")
+        self.assertIsNone(handler.redirect_request(req, None, 302, "Found", {}, "https://evil.invalid/"))
+        class RedirectOpener:
+            def open(self, request, timeout):
+                raise urllib.error.HTTPError(request.full_url, 301, "Moved", {"Location": "https://other.invalid/"}, None)
+        gh = GitHub(token="dummy", opener=RedirectOpener())
+        with self.assertRaisesRegex(ResearchError, "301"):
+            gh.request("GET", "/repos/example/synthetic")
+
+    def test_oversized_response_rejected(self):
+        class HugeOpener:
+            def open(self, request, timeout):
+                return io.BytesIO(b'{"id": 1}' + b" " * MAX_BYTES)
+        gh = GitHub(token="dummy", opener=HugeOpener())
+        with self.assertRaises(ResearchError):
+            gh.request("GET", "/repos/example/synthetic")
 
 
 if __name__ == "__main__":
