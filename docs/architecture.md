@@ -1,0 +1,42 @@
+# Architecture Overview
+
+AI Research Orchestrator is a zero-dependency Python 3.10+ package split into two cooperating standard-library modules: `research_orchestrator` (`research` CLI) and `researchproof` (`researchproof` / `research proof` CLI).
+
+## Module Boundaries
+
+```
+src/
+├── research_orchestrator/
+│   ├── cli.py          # Argparse entrypoint; dispatches core, privacy, github, and proof subcommands
+│   ├── store.py        # Transactional SQLite workspace (.research/state.sqlite3) and Git ignore guard
+│   ├── privacy.py      # Heuristic publication scanner (secrets, user paths, emails, DB companions)
+│   ├── github_state.py # OS file lock (github-sync.lock) and local github_issues association table
+│   └── github_sync.py  # Opt-in one-way GitHub REST + GraphQL status exporter with SHA-256 approval digests
+└── researchproof/
+    └── cli.py          # File-backed SHA-256 claim & evidence review ledger with exclusive writer lock
+```
+
+## Local Workspace Data Model (`.research/state.sqlite3`)
+
+- **`tasks`**: `id`, `title`, `project`, `objective`, `acceptance`, `due`, `status` (`draft`, `ready`, `running`, `waiting`, `review`, `approved`), `revision`, `handoff_id`, `owner`, `updated`.
+- **`prompts`**: `(task, revision)` primary key preserving exact UTF-8 prompt body, `author`, `created`.
+- **`handoffs`**: `id`, `task`, `revision`, `agent`, validated JSON `body`, `created`.
+- **`reviews`**: `id`, `task`, `revision`, `handoff_id`, `reviewer`, `decision` (`pass`, `fail`, `inconclusive`), `note`, `created`.
+- **`events`**: append-only audit trail of local state transitions.
+- **`github_issues`** *(created on first GitHub reconciliation/adoption)*: `(repo_id, alias)` primary key storing `phase` (`ready`, `pending`, `bound`), `attempt`, `number`, `node_id`.
+
+All store mutations use `BEGIN IMMEDIATE` SQLite transactions with `PRAGMA foreign_keys=ON` and rollback on exception.
+
+## Data Flow & Privacy Boundary
+
+```mermaid
+flowchart LR
+    Local["Local Workspace (.research/state.sqlite3)"] -->|"Core CLI (offline)"| Reports["status / resume / weekly-report / history"]
+    Local -->|"Only (id, status)"| Sync["github_sync (plan -> SHA-256 digest -> apply)"]
+    Sync -->|"Opaque alias + state only"| GH["GitHub REST Issues & GraphQL ProjectV2"]
+    Evidence["Claim Evidence Files"] -->|"SHA-256 fingerprints"| Proof["ResearchProof Ledger (claims.json)"]
+    Staging["Public Staging Dir"] -->|"Read-only scan"| Scan["privacy-scan"]
+```
+
+- **Local-only by default:** Core workflow commands, `weekly-report`, `privacy-scan`, and `researchproof` never open network sockets.
+- **Explicit export boundary:** `github_sync` reads `store.sync_states()` (only `id` and `status`), maps selected task IDs to local 32-hex UUID aliases, and never transmits titles, prompts, handoffs, blockers, reviewer notes, or evidence paths.
