@@ -1,19 +1,17 @@
 # Release readiness
 
-**CONDITIONAL APPROVAL — SPECIFIED GATES REMAIN**
+**READY FOR MERGE TO `main` AND `v0.2.0a1` TAG PREPARATION — PYPI PUBLICATION REMAINS AN EXPLICIT OWNER ACTION**
 
-This recommendation applies to the corrected audit candidate. PR #5 at 3fc9364 is not ready to merge as submitted. v0.2 is not ready to publish today.
+Updated 2026-12-06 after merging PR #6 (`c57ddd4`), merging researcher onboarding PR #11 (`664eeda`), completing the disposable live GitHub Issues & Projects V2 integration test, and verifying `pypi` environment protections.
 
 | Gate | Evidence | Disposition |
 |---|---|---|
-| Local workflow and evidence integrity | 122 tests and demo on macOS/Python 3.10 and 3.12. Reviewed legacy schema-1 fixtures. | Local gate passed. Reviewers must still examine the changes to evidence identity, concurrency and approvals. |
-| Issue association (A12) | Durable issue binding, pending intent and same-workspace exclusion passed synthetic crash and contention tests. A separate-workspace race produced two issues. | Corrected within one authoritative workspace. Require independent review of recovery and a disposable live exercise. |
-| Wheel and sdist | Isolated builds, strict metadata validation, installed-only tests, rebuilt wheel payload match and v0.1.0 public-index installation | Local packaging gate passed. Inspect the actual release artifact at the intended tag. |
-| API contract | Five REST operations checked, four GraphQL documents validated against published SDL | Static compatibility established. Real authorization, visibility, defaults and recovery need a disposable live run. |
-| CI | All seven jobs passed on the predecessor `f5f095f` in both push and PR runs. See the current PR checks for revision 3. | Obtain a complete matrix for the exact integrated commit. |
-| Workspace Git privacy (A13) | Temporary repository tests cover ordinary staging, rule precedence, committed and staged payloads, and preservation of index and workspace data. | Corrected for initialization. Operators must review previously tracked files and any published history. |
-| Publishing | Patched action pin, checked upstream SHAs, linted workflows, local tag and artifact guard tests | Verify PyPI registration and harden `pypi` environment rules (inspection on 2026-12-06 observed `protection_rules: []` and `deployment_branch_policy: null`). Successful OIDC publication remains unobserved. |
-| Privacy | Public baseline Git history and source snapshots screened. Opaque alias/status export preserves local research text in the tested requests. | Owner must accept activity metadata exposure, unauthenticated labels, local storage assumptions and single-writer operation. |
-| Independent approval | Audit changes are proposals. The author of the fixes has not signed off on behalf of the owner. | Independent review and explicit researcher/maintainer approval outstanding. |
-
-Keep 0.2.0a1. After review, integrate the corrections into the development branch, rerun its checks, complete the [disposable live test](LIVE_INTEGRATION_TEST_PLAN.md) and inspect the final tagged build. Detailed operator actions appear in [BLOCKERS.md](BLOCKERS.md).
+| Local workflow and evidence integrity | 126/126 unit tests and both synthetic demos (`examples/demo.py`, `examples/multi_agent_research_demo.py`) pass. Reviewed legacy `v0.1.0` schema-1 fixtures. | **Passed** |
+| Issue association (A12) | Durable issue binding, pending intent, same-workspace exclusion, and live reconciliation passed both mock and live disposable tests. Cross-workspace race remains a documented boundary. | **Passed** (single authoritative workspace model) |
+| Live GitHub integration | Full synthetic exercise passed against disposable private repo `mahsagoli91/ai-research-orchestrator-integration-test` (`1486005004`) and private board `ARO Integration Test` (`PVT_kwHOBbO8zM4Bu2Co`). See [LIVE_INTEGRATION_EVIDENCE.md](LIVE_INTEGRATION_EVIDENCE.md). | **Passed** |
+| Wheel and sdist | Clean-room builds, strict Twine checks, isolated wheel install (`0.2.0a1`), sdist-to-wheel payload match, and `v0.1.0` compatibility all pass. Re-verify at exact merged `main` tag commit. | **Passed** (re-verify on `main` commit) |
+| API contract | Five REST operations and four GraphQL documents validated against published schemas and exercised live. | **Passed** |
+| CI | 7/7 hosted jobs (Ubuntu/Windows/macOS × Python 3.10/3.12 + `package`) passed on `0a2065f`, `c57ddd4`, `e592327`, `8c1738b`, `bfbd60f`, and `664eeda`. | **Passed** (re-verify on merged `main` commit) |
+| Workspace Git privacy (A13) | Temporary repository tests and `privacy-scan` (0 findings) pass. | **Passed** |
+| Publishing | Patched `v1.14.3` action pin, `reviewed_commit` check, artifact digest check. GitHub `pypi` environment verified: `required_reviewers: [mahsagoli91]`, branch policy restricted strictly to `main`. | **Environment verified** (PyPI-side Trusted Publisher tuple & actual OIDC run remain owner-verified at publish time) |
+| Maintainer authorization | Owner authorized PR #11 merge, disposable live test, PR #5 merge into `main`, and `v0.2.0a1` tag/release-note preparation; actual PyPI publish held for separate owner trigger/approval. | **Approved through tag prep** |

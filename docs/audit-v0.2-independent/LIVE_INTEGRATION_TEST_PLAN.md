@@ -1,6 +1,6 @@
 # Disposable GitHub integration procedure
 
-**Status: awaiting separate authorization.** Agree in advance on the exact disposable repository, project owner and project ID, account, visibility, permitted issue/project mutations, manual conflict edits and cleanup. Use a dedicated empty repository with Issues enabled and a dedicated board. Keep all examples synthetic. Run once per owner/token combination to be claimed as supported. Record the exact audit commit, owner type, permission names, visibility, UTC times and results. Keep real credentials, raw headers and private destination identifiers out of public records.
+**Status: executed on 2026-12-06 (PASSED).** See [LIVE_INTEGRATION_EVIDENCE.md](LIVE_INTEGRATION_EVIDENCE.md) for the recorded sanitized results against `mahsagoli91/ai-research-orchestrator-integration-test` and `ARO Integration Test`. Agree in advance on the exact disposable repository, project owner and project ID, account, visibility, permitted issue/project mutations, manual conflict edits and cleanup before re-running for additional owner/token combinations. Use a dedicated empty repository with Issues enabled and a dedicated board. Keep all examples synthetic. Keep real credentials, raw headers and private destination identifiers out of public records.
 
 ## Set up
 

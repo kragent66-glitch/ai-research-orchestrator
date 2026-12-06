@@ -17,7 +17,7 @@ python -m pip install ai-research-orchestrator==0.1.0
 research --version
 ```
 
-The GitHub integration described below belongs to the development version and is not in v0.1.0. To try the development code, clone the repository, switch to `feature/github-sync-v0.2` (or download that branch), and run the following in the checkout. The source checkout and source distribution both include the synthetic examples.
+The GitHub integration described below belongs to `0.2.0a1` (alpha pre-release). To install from a source checkout (or the `v0.2.0a1` tag once released), clone the repository and run the following in the checkout. The source checkout and source distribution both include the synthetic examples.
 
 ```sh
 python -m venv .venv
@@ -28,7 +28,7 @@ research --version
 research --help
 ```
 
-[PyPI release 0.1.0](https://pypi.org/project/ai-research-orchestrator/0.1.0/) is available; this development revision is not yet published. Building locally may require setuptools/wheel or access to obtain build dependencies. For development without installing, run `PYTHONPATH=src python -m research_orchestrator --help` on Unix/macOS (set `PYTHONPATH` appropriately on Windows).
+[PyPI release 0.1.0](https://pypi.org/project/ai-research-orchestrator/0.1.0/) is published; `0.2.0a1` pre-release publication to PyPI is pending owner trigger. Building locally may require setuptools/wheel or access to obtain build dependencies. For development without installing, run `PYTHONPATH=src python -m research_orchestrator --help` on Unix/macOS (set `PYTHONPATH` appropriately on Windows).
 
 ## Five-minute example
 

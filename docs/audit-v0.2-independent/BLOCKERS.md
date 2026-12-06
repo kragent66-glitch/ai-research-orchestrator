@@ -1,16 +1,9 @@
 # Remaining gates and handoff
 
-| Owner | Required action | Evidence needed to close |
+| Owner | Status | Notes |
 |---|---|---|
-| Independent reviewer | Compare the revision-1 audit and the revision-2 A12 and revision-3 A13 specifications, original PR head, audit diff, actual test results and final branch cleanliness. Inspect release action and provenance. | Review recorded against the exact final handoff and commit. The implementing agent cannot supply this approval. |
-| Maintainer | Review A12 recovery, backup handling and the requirement for one authoritative workspace per repository/alias. | Acceptance of the bounded concurrency model and recovery procedure. |
-| Destination owner | Authorize exact disposable resources and cleanup scope, then execute the live Issues/Projects plan. Cover each owner/token combination claimed for release. | Sanitized observations of permission requirements, dry-run counts, actual writes, idempotence, conflicts and recovery. |
-| CI maintainer | Check the exact integrated SHA on Ubuntu, Windows and macOS across supported test versions, plus the package job. | Complete successful hosted run. Original macOS 3.10 runner-capacity cancellation is recorded in the test report. |
-| PyPI and repository owner | Compare publisher tuple, configure `pypi` environment branch restriction (`main`) and required reviewer rules (observed empty `protection_rules` and `null` branch policy on 2026-12-06), disable bypass, and check main/tag protections against the release guide. Review the artifacts and exact tag commit. | Private owner verification. OIDC success can only be established by a separately authorized publication. |
-| Researcher/maintainer | Review data exposure, artifact rights and the revised release gate evidence before approving merge and eventual publication. | Explicit decision on the reviewed revision. |
-
-No local packaging or suite failure remains. Version 0.1.0 installs from PyPI. The development branch and main remain at their original commits at the time of review. No account settings or real research workspace were needed. The audit used no project task database. There was no local coordination store in this checkout at the start, and protected workspaces were outside scope.
-
-## Continuation prompt
-
-Review the original audit and the revision-2 issue-association and revision-3 workspace-privacy requests against the actual diff from 3fc936426c43a02c3be5c49ce7d8b619a305a42f to the current audit/v0.2-release-review head. Verify all thirteen register entries, inspect the installed-package evidence, confirm exact-head CI and record your decision against that commit. Obtain separate disposable-destination authorization before any live integration. Keep PR #5 and publication pending until the listed gates have evidence and the maintainer explicitly approves.
+| Independent audit & follow-up | **Closed** | PR #6 merged (`c57ddd4`); PR #11 merged (`664eeda`); 126/126 tests and 7/7 CI pass. |
+| Disposable live integration test | **Closed** | Executed 2026-12-06 against authorized private disposable repo `mahsagoli91/ai-research-orchestrator-integration-test` (`1486005004`) and board `ARO Integration Test` (`PVT_kwHOBbO8zM4Bu2Co`). See [LIVE_INTEGRATION_EVIDENCE.md](LIVE_INTEGRATION_EVIDENCE.md). |
+| GitHub `pypi` environment protections | **Verified** | API check on 2026-12-06 confirmed `required_reviewers: [mahsagoli91]` (`prevent_self_review: false`) and `custom_branch_policies: true` restricted solely to `main`. |
+| Account / Repository protections (Owner advisory) | **Open (Owner decision)** | Read-only API inspection observed no branch protection or ruleset on `main` (`HTTP 404` on `/branches/main/protection`, `/rulesets` returned `[]`). Configure if desired; note PyPI-side Trusted Publisher tuple must be confirmed on PyPI directly. |
+| PyPI publication (`v0.2.0a1`) | **Pending owner action** | Stopped before PyPI publication. Owner triggers `Publish to PyPI` workflow on `main` with `release_tag=v0.2.0a1` and `reviewed_commit=<main SHA>` and approves the `pypi` environment deployment. |

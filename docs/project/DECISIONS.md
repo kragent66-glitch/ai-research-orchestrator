@@ -19,3 +19,7 @@
 5. **Zero third-party runtime dependencies**
    - *Context:* Researchers install across varied academic environments (macOS, Linux, Windows, Python 3.10+).
    - *Decision:* Keep both `research_orchestrator` and `researchproof` strictly Python standard library only.
+
+6. **Preserve fail-closed read-after-write semantics after live GitHub test**
+   - *Context:* Live integration testing on 2026-12-06 observed GitHub REST `/issues` and GraphQL `ProjectV2.items` read-after-write lag right after `POST` / `addProjectV2ItemById`. The adapter failed closed (`New project item is not yet visible; generate a fresh plan`) and converged cleanly on the subsequent `plan` + `apply` without duplicating items.
+   - *Decision:* Keep the fail-closed non-retrying behavior in `github_sync.py` and document the observed lag and recovery behavior in `LIVE_INTEGRATION_EVIDENCE.md`.

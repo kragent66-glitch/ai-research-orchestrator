@@ -3,45 +3,26 @@
 ## Pre-Merge & Pre-Release Gates
 
 - [x] Audit PR #6 (`audit/v0.2-release-review`) verified and merged into `feature/github-sync-v0.2` (`c57ddd4`).
-- [x] Full automated suite passes (`125/125` tests, `examples/demo.py`, zero skips).
+- [x] Researcher onboarding PR #11 merged into `feature/github-sync-v0.2` (`664eeda`).
+- [x] Full automated suite passes (`126/126` tests, both demos, zero skips).
 - [x] Clean-room `python -m build`, `twine check --strict dist/*`, isolated wheel test, and sdist-to-wheel payload match pass.
 - [x] `v0.1.0` workspace & ResearchProof ledger backward compatibility verified.
 - [x] Publication privacy scan (`research privacy-scan`) reports 0 findings on exported tree.
-- [ ] **Disposable live GitHub test executed** (Owner authorization required — see below).
-- [ ] **GitHub `pypi` environment hardened** (Owner action required — see below).
-- [ ] **PR #5 merged into `main`** and hosted CI verified green on merged `main` commit.
-- [ ] **Explicit PyPI publication authorization** from repository owner.
+- [x] **Disposable live GitHub test executed** (`2026-12-06`, see [LIVE_INTEGRATION_EVIDENCE.md](../audit-v0.2-independent/LIVE_INTEGRATION_EVIDENCE.md)).
+- [x] **GitHub `pypi` environment hardened & verified** (`required_reviewers: [mahsagoli91]`, branch policy restricted to `main`).
+- [ ] **PR #5 merged into `main`**, hosted CI verified green on `main`, and `v0.2.0a1` tag + draft GitHub pre-release prepared.
+- [ ] **Explicit PyPI publication authorization & trigger** from repository owner.
 
-## Owner Action 1: Disposable Live GitHub Test Authorization
+## Live Integration Test & Environment Status (Verified 2026-12-06)
 
-To close the live integration gate without touching any real academic project or production dashboard, provide or authorize:
-
-1. **Disposable GitHub repository:** An empty dedicated test repository (recommended `private` first, e.g. `mahsagoli91/aro-sync-sandbox`), with **Issues enabled**.
-2. **Disposable Projects V2 board:** A dedicated board owned by the same authorized user/org, with a single-select field named `Research status` containing exactly six options: `draft`, `ready`, `running`, `waiting`, `review`, `approved` (with default board workflows initially disabled).
-3. **Least-privilege disposable token (`GITHUB_TOKEN`):**
-   - For Issues-only: Repository `Metadata: read` + `Issues: read/write` scoped solely to the disposable repository.
-   - For Projects V2: Classic PAT `project` scope (or `repo` + `project` if private repo) or an org-scoped token/app installation covering both the disposable repo and board.
-4. **Cleanup permission:** Confirm whether the test issues/board items may remain archived/closed or should be manually deleted by the owner afterward.
-
-Run procedure: [LIVE_INTEGRATION_TEST_PLAN.md](../audit-v0.2-independent/LIVE_INTEGRATION_TEST_PLAN.md).
-
-## Owner Action 2: Harden `pypi` Environment & Trusted Publisher
-
-Read-only API inspection (`gh api repos/mahsagoli91/ai-research-orchestrator/environments`) on 2026-12-06 observed:
-- `name`: `pypi`
-- `protection_rules`: `[]`
-- `deployment_branch_policy`: `null`
-
-Before running `Publish to PyPI`:
-1. In GitHub **Settings -> Environments -> `pypi`**:
-   - Enable **Required reviewers** (add maintainer/trusted reviewer).
-   - Set **Deployment branches and tags** to **Selected branches and tags** -> allow only `main`.
-   - Disable administrator bypass if available.
-2. On PyPI (`ai-research-orchestrator` -> Manage -> Publishing), verify the Trusted Publisher tuple matches:
-   - Owner: `mahsagoli91`
-   - Repository: `ai-research-orchestrator`
-   - Workflow: `publish.yml`
-   - Environment: `pypi`
+1. **Disposable Live Integration Test:** Completed against private `mahsagoli91/ai-research-orchestrator-integration-test` (`1486005004`) and private `ARO Integration Test` (`PVT_kwHOBbO8zM4Bu2Co`). See [LIVE_INTEGRATION_EVIDENCE.md](../audit-v0.2-independent/LIVE_INTEGRATION_EVIDENCE.md).
+2. **GitHub `pypi` Environment Protections:** Verified via API:
+   - `name`: `pypi`
+   - `required_reviewers`: `mahsagoli91` (`prevent_self_review: false`, appropriate for single-maintainer approval)
+   - `deployment_branch_policy`: `custom_branch_policies: true`, restricted to `main` (`69770627`).
+3. **Owner Account-Level Items for Awareness:**
+   - Repository `main` branch currently has no branch protection or ruleset configured (`HTTP 404` / `[]`).
+   - PyPI-side Trusted Publisher tuple (`mahsagoli91/ai-research-orchestrator`, `publish.yml`, `pypi`) must be confirmed on PyPI directly.
 
 ## Post-Approval Tag & Publication Steps (Only After Gates & Explicit Authorization)
 

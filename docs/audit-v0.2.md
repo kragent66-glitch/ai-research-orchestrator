@@ -14,11 +14,11 @@ Scope: public repository only; v0.2 development head db6912b and released main 9
 
 ## Required before release
 
-- [ ] Final PR CI matrix and packaging job pass.
-- [ ] Independent human or separately tasked reviewer checks code, provenance, API schema, permissions, and pinned third-party actions.
-- [ ] Live synthetic Issues and ProjectV2 test in separately authorized disposable destinations; verify dry run, apply, re-plan, manual conflict and failure recovery.
-- [ ] Owner configures pypi environment and Trusted Publisher; review deployment protection settings.
-- [ ] Review release artifacts for secrets and distribution content. Approve merge and create reviewed version tag.
-- [ ] Verify published version and install in clean environment.
+- [x] Final PR CI matrix and packaging job pass (`664eeda` and subsequent integration updates).
+- [x] Independent audit PR #6 verified and merged into `feature/github-sync-v0.2`.
+- [x] Live synthetic Issues and ProjectV2 test in separately authorized disposable destinations; verified dry run, apply, re-plan, manual conflicts, legacy adoption, pending recovery, and local OS lock ([LIVE_INTEGRATION_EVIDENCE.md](audit-v0.2-independent/LIVE_INTEGRATION_EVIDENCE.md)).
+- [x] GitHub `pypi` environment protections verified (`required_reviewers: [mahsagoli91]`, branch restriction `main`); PyPI-side Trusted Publisher tuple remains owner-confirmed on PyPI.
+- [ ] Review release artifacts at the merged `main` commit and tag `v0.2.0a1`.
+- [ ] Owner triggers `Publish to PyPI` and verifies published pre-release in a clean environment.
 
 Residual limitations: no two-way synchronization, no encrypted/authenticated ledger, no transactional remote writes, no guarantee against hostile local processes, no proof automation, and no production integration test. Do not use private research workspaces for live tests until the owner separately authorizes that use.
