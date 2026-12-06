@@ -2,11 +2,11 @@
 
 **Status: PASSED**  
 **Executed:** 2026-12-06T17:03:02Z to 2026-12-06T17:05:17Z UTC  
-**Candidate Tested:** Clean-room wheel (`0.2.0a1`) built from `feature/github-sync-v0.2` (`664eedaa1de581c828951970b1a1f8648eb784f2`)  
-**Authorized Disposable Repository:** `mahsagoli91/ai-research-orchestrator-integration-test` (`id: 1486005004`, owner type `User`, `private: true`, `visibility: private`, `has_issues: true`)  
-**Authorized Disposable Board:** `ARO Integration Test` (`PVT_kwHOBbO8zM4Bu2Co`, `public: false`, dedicated field `Research status` `PVTSSF_lAHOBbO8zM4Bu2Cozhs4kmI` with options `draft`, `ready`, `running`, `waiting`, `review`, `approved`)
+**Candidate Tested:** Clean-room wheel (`0.2.0a1` checkpoint, functionally identical codebase to `0.2.0`) built from `feature/github-sync-v0.2` (`664eedaa1de581c828951970b1a1f8648eb784f2`)  
+**Authorized Disposable Repository:** Owner-authorized dedicated private disposable repository (owner type `User`, `private: true`, `visibility: private`, `has_issues: true`; private identifier omitted from public records)  
+**Authorized Disposable Board:** Owner-authorized dedicated private Projects V2 board (`public: false`, dedicated single-select field `Research status` with options `draft`, `ready`, `running`, `waiting`, `review`, `approved`; private node IDs omitted from public records)
 
-All task titles, objectives, prompts, agents, and aliases were synthetic (`DEMO-1`–`DEMO-4` mapped to fresh UUID hex strings). No real research repositories or the owner's private `Academic Work Dashboard` were accessed or modified. No credentials were written to disk or output.
+All task titles, objectives, prompts, agents, and aliases were synthetic (`DEMO-1`–`DEMO-4` mapped to fresh UUID hex strings). No real research repositories or existing private academic boards were accessed or modified. No credentials were written to disk or output.
 
 ## Observed Results
 

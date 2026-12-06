@@ -11,8 +11,8 @@ v0.1.0 was uploaded manually. The new workflow is intentionally manual and separ
 ## Release procedure
 
 - Review and merge the intended version changes after all required tests, independent review, and disposable live API validation.
-- Confirm the version in pyproject.toml and research_orchestrator/__init__.py matches. For development alpha builds use the matching prerelease tag, e.g. v0.2.0a1. Do not reuse a published version.
-- Create the reviewed tag from main and verify the GitHub release. Select prerelease for alpha releases.
+- Confirm the version in pyproject.toml and research_orchestrator/__init__.py matches. Use the matching tag (e.g. `v0.2.0`, or `v0.2.0a1` for prereleases). Do not reuse a published version.
+- Create the reviewed tag from main and verify the GitHub release (select prerelease only for alpha/beta/rc tags).
 - Under Actions → Publish to PyPI → Run workflow, select main, enter the existing tag and paste the full commit SHA from the independent review. The tag must resolve to that exact SHA. The workflow checks tag syntax, ancestry from main, project name and version; builds wheel and sdist, checks both archive identities and the installed CLI version, tests the installed wheel, and records a checksum covering both distributions before testing. Inspect the artifact and logs before approving the pypi environment.
 - The isolated publishing job checks the downloaded files against the build checksum and exchanges GitHub OIDC identity for short-lived PyPI credentials. It does not check out or execute project source. Verify the package and install in a new environment after success.
 

@@ -6,7 +6,7 @@
 
 Research projects span many sessions, tools and reviewers. When a session ends or reaches a usage limit, the next agent needs the exact task specification, current state and remaining work—not a vague chat summary. This toolkit provides a durable, versioned record of that workflow, independent of any model provider.
 
-Version 0.2.0a1 is a development alpha. It includes a Python CLI, a transactional SQLite workspace, reusable agent instructions, an evidence review ledger (ResearchProof), and a heuristic publication privacy scanner. It does not autonomously invoke models, execute prompts, or prove mathematical claims. Optional GitHub Issues and Projects status export is available with explicit dry-run approval; see [GitHub synchronization](docs/github-sync.md).
+Version 0.2.0 includes a Python CLI, a transactional SQLite workspace, reusable agent instructions, an evidence review ledger (ResearchProof), and a heuristic publication privacy scanner. It does not autonomously invoke models, execute prompts, or prove mathematical claims. Optional GitHub Issues and Projects status export is available with explicit dry-run approval; see [GitHub synchronization](docs/github-sync.md).
 
 ## Install
 
@@ -17,7 +17,7 @@ python -m pip install ai-research-orchestrator==0.1.0
 research --version
 ```
 
-The GitHub integration described below belongs to `0.2.0a1` (alpha pre-release). To install from a source checkout (or the `v0.2.0a1` tag once released), clone the repository and run the following in the checkout. The source checkout and source distribution both include the synthetic examples.
+The GitHub integration described below is part of `0.2.0` (not in `v0.1.0`). Once `0.2.0` is published on PyPI, install it into a virtual environment with `python -m pip install ai-research-orchestrator==0.2.0`, or install from a source checkout / the `v0.2.0` tag:
 
 ```sh
 python -m venv .venv
@@ -28,7 +28,7 @@ research --version
 research --help
 ```
 
-[PyPI release 0.1.0](https://pypi.org/project/ai-research-orchestrator/0.1.0/) is published; `0.2.0a1` pre-release publication to PyPI is pending owner trigger. Building locally may require setuptools/wheel or access to obtain build dependencies. For development without installing, run `PYTHONPATH=src python -m research_orchestrator --help` on Unix/macOS (set `PYTHONPATH` appropriately on Windows).
+[PyPI release 0.1.0](https://pypi.org/project/ai-research-orchestrator/0.1.0/) is published; `0.2.0` is prepared on `main` (tag `v0.2.0`) pending PyPI publication. Building locally may require setuptools/wheel or access to obtain build dependencies. For development without installing, run `PYTHONPATH=src python -m research_orchestrator --help` on Unix/macOS (set `PYTHONPATH` appropriately on Windows).
 
 ## Five-minute example
 

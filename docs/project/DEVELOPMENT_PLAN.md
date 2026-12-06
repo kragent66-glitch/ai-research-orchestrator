@@ -6,12 +6,12 @@
 - Heuristic `privacy-scan` for publication staging trees.
 - Released to PyPI as `0.1.0` (`995cb35`).
 
-## Milestone 2 — v0.2.0a1 Stabilization & Release (Current)
+## Milestone 2 — v0.2.0 Stabilization & Release (Release-Ready)
 - Opt-in one-way GitHub Issues and Projects V2 status export (`github plan`, `github reconcile`, `github apply`) with opaque UUID hex aliases and SHA-256 approval digests.
-- Integrated PR #6 independent audit fixes (A01–A13): patched `gh-action-pypi-publish` (`v1.14.3`), tag/commit and artifact checksum verification, durable `github_issues` bindings, same-workspace OS locking, `.research/.gitignore` protection + tracked-index warning, ResearchProof writer lock + physical file identity checks, and date-range validation.
-- **Pending gate:** Execute live disposable GitHub Issues/Projects V2 validation, harden `pypi` environment protections, merge PR #5 into `main`, and obtain maintainer approval for `v0.2.0a1` tag/publish.
+- Integrated PR #6 independent audit fixes (A01–A13), PR #11 researcher onboarding docs and multi-agent demo, live disposable GitHub integration verification, and `pypi` environment verification (`v0.2.0a1` preserved as an unpublished historical checkpoint).
+- **Remaining owner action:** Trigger `Publish to PyPI` for `v0.2.0` and approve `pypi` environment deployment.
 
-## Milestone 3 — Researcher Adoption & Multi-Agent Ergonomics (In Progress on separate branch)
+## Milestone 3 — Researcher Adoption & Multi-Agent Ergonomics (Completed for v0.2.0)
 - 5-minute researcher quick-start tutorial, cross-agent onboarding instructions (Claude Code, Codex, Antigravity, Gemini, ChatGPT), troubleshooting/recovery guide, architecture overview, and draft pilot evaluation guide.
 - Reproducible multi-agent interrupted-handoff + ResearchProof demonstration (`examples/multi_agent_research_demo.py`).
 - Issue templates and scoped post-v0.2 community/contributor issues.

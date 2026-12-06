@@ -17,7 +17,7 @@ python -m pip install ai-research-orchestrator==0.1.0
 research --version
 ```
 
-*(If you are testing the v0.2 development branch from a source checkout, run `python -m pip install .` instead.)*
+*(If installing `0.2.0` from a source checkout prior to PyPI publication—or when testing unreleased changes—run `python -m pip install .` from the repository root; once published, install `ai-research-orchestrator==0.2.0`.)*
 
 ## 2. Initialize a private workspace
 

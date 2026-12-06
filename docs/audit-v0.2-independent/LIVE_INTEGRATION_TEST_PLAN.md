@@ -1,6 +1,6 @@
 # Disposable GitHub integration procedure
 
-**Status: executed on 2026-12-06 (PASSED).** See [LIVE_INTEGRATION_EVIDENCE.md](LIVE_INTEGRATION_EVIDENCE.md) for the recorded sanitized results against `mahsagoli91/ai-research-orchestrator-integration-test` and `ARO Integration Test`. Agree in advance on the exact disposable repository, project owner and project ID, account, visibility, permitted issue/project mutations, manual conflict edits and cleanup before re-running for additional owner/token combinations. Use a dedicated empty repository with Issues enabled and a dedicated board. Keep all examples synthetic. Keep real credentials, raw headers and private destination identifiers out of public records.
+**Status: executed on 2026-12-06 (PASSED).** See [LIVE_INTEGRATION_EVIDENCE.md](LIVE_INTEGRATION_EVIDENCE.md) for the recorded sanitized results against an owner-authorized private disposable repository and Projects V2 board. Agree in advance on the exact disposable repository, project owner and project ID, account, visibility, permitted issue/project mutations, manual conflict edits and cleanup before re-running for additional owner/token combinations. Use a dedicated empty repository with Issues enabled and a dedicated board. Keep all examples synthetic. Keep real credentials, raw headers and private destination identifiers out of public records.
 
 ## Set up
 

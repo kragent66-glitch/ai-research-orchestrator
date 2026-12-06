@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Existing reviewed release tag, e.g. v0.2.0a1'
+        description: 'Existing reviewed release tag, e.g. v0.2.0'
         required: true
         type: string
       reviewed_commit:

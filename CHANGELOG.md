@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.0a1 (development)
+## 0.2.0 — 2026-12-06
 
 - Optional one-way status export to explicitly allowed GitHub repositories and ProjectV2 boards.
 - Dry-run approval digest, conflict checks, opaque task aliases and mocked API/HTTP/GraphQL tests.
@@ -12,7 +12,9 @@
   - Protect ResearchProof ledgers with an exclusive writer lock, stale-snapshot rejection, nonportable evidence filename rejection, and physical file identity deduplication.
   - Harden workspace initialization (`init`) to recover empty SQLite reservations, preserve existing `.gitignore` bytes while ensuring catch-all coverage before DB creation, and warn (without leaking filenames) if Git already indexes `.research/` payloads.
   - Redact sensitive filenames in `privacy-scan`, flag SQLite companion files, and validate `weekly-report` date ranges cleanly.
-- SPDX license metadata, source distribution examples/docs, build and installed-wheel checks, and a manually triggered Trusted Publishing workflow.
+- Documentation & onboarding: added 5-minute researcher quick start, multi-agent onboarding guide, troubleshooting & recovery guide (incorporating live GitHub API read-after-write and default board-workflow observations), architecture overview, and `examples/multi_agent_research_demo.py`.
+- SPDX license metadata, source distribution examples/docs, build and installed-wheel checks, `v0.1.0` backward-compatibility verification, live disposable GitHub integration verification, and a manually triggered Trusted Publishing workflow.
+- *(Note: `v0.2.0a1` was preserved as an unpublished historical alpha checkpoint tag prior to finalizing `0.2.0`.)*
 
 
 ## 0.1.0 — initial alpha
