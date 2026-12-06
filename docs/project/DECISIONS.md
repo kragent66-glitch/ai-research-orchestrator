@@ -1,0 +1,21 @@
+# Architectural & Release Decisions
+
+1. **Hold PR #5 merge into `main` until live integration evidence exists**
+   - *Context:* All 125 mock/unit tests, clean-room packaging checks, and `v0.1.0` compatibility checks pass on `feature/github-sync-v0.2`, but no live GitHub Issues/Projects V2 test has run against an authorized disposable destination.
+   - *Decision:* Keep PR #5 open and unmerged until a separately authorized disposable live test completes per `docs/audit-v0.2-independent/LIVE_INTEGRATION_TEST_PLAN.md`. Do not bypass release gates merely because GitHub reports `MERGEABLE`.
+
+2. **Retain package version `0.2.0a1`**
+   - *Context:* Current development code targets `0.2.0a1` alpha.
+   - *Decision:* Keep `0.2.0a1` until live integration, `pypi` environment hardening, and owner sign-off complete.
+
+3. **Single authoritative workspace per GitHub repository/alias**
+   - *Context:* `github_state.py` enforces same-workspace locking via OS file locks (`github-sync.lock`) and durable SQLite intent/binding (`github_issues`), while GitHub's `POST /repos/{owner}/{repo}/issues` has no conditional-create idempotency key.
+   - *Decision:* Document and enforce the single-authoritative-workspace boundary rather than claiming cross-workspace exactly-once creation.
+
+4. **Place researcher onboarding & adoption docs in a separate PR targeting `feature/github-sync-v0.2`**
+   - *Context:* Keep the audited PR #5 code diff clean and inspectable while advancing Phase VII/VIII documentation and multi-agent demo improvements.
+   - *Decision:* Target a dedicated branch (`docs/researcher-onboarding-and-adoption`) at `feature/github-sync-v0.2` so maintainer review of v0.2 core vs. documentation remains modular.
+
+5. **Zero third-party runtime dependencies**
+   - *Context:* Researchers install across varied academic environments (macOS, Linux, Windows, Python 3.10+).
+   - *Decision:* Keep both `research_orchestrator` and `researchproof` strictly Python standard library only.
