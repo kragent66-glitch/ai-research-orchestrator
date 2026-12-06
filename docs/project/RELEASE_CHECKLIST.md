@@ -11,8 +11,7 @@
 - [x] **Disposable live GitHub test executed** (`2026-12-06`, see [LIVE_INTEGRATION_EVIDENCE.md](../audit-v0.2-independent/LIVE_INTEGRATION_EVIDENCE.md)).
 - [x] **GitHub `pypi` environment hardened & verified** (`required_reviewers: [mahsagoli91]`, branch policy restricted to `main`).
 - [x] **PR #5 merged into `main` (`ce856510480d794082fbd21067b0eeb39995e337`)** and `v0.2.0a1` (`8df3c2a1095660af36dad85c1d0557c5f2ef3a02`) preserved as an unpublished historical checkpoint.
-- [x] **Version `0.2.0` merged to `main` (`6b6ec3faf98c8cee97babce117a8d3ddf456b177`)**, hosted CI (`47689606120`) & clean-room `0.2.0` artifacts verified, annotated tag `v0.2.0` (`38a92cda56f151964ef9550020a7a139e3128227`) pushed, and draft GitHub release created.
-- [ ] **Explicit PyPI publication authorization & trigger** from repository owner.
+- [x] **Version `0.2.0` merged to `main` (`6b6ec3faf98c8cee97babce117a8d3ddf456b177`)**, hosted CI (`47689606120`) & clean-room `0.2.0` artifacts verified, annotated tag `v0.2.0` (`38a92cda56f151964ef9550020a7a139e3128227`) pushed, and **published to PyPI**.
 
 ## Live Integration Test & Environment Status (Verified 2026-12-06)
 
@@ -25,15 +24,9 @@
    - Repository `main` branch currently has no branch protection or ruleset configured (`HTTP 404` / `[]`).
    - PyPI-side Trusted Publisher tuple (`mahsagoli91/ai-research-orchestrator`, `publish.yml`, `pypi`) must be confirmed on PyPI directly.
 
-## Post-Approval Tag & Publication Steps (`v0.2.0`)
+## Post-Approval Tag & Publication Status (`v0.2.0`)
 
-Annotated tag `v0.2.0` (`38a92cda56f151964ef9550020a7a139e3128227`) points to reviewed commit `6b6ec3faf98c8cee97babce117a8d3ddf456b177`, and the draft GitHub release is prepared (`https://github.com/mahsagoli91/ai-research-orchestrator/releases/tag/untagged-d71e44e2826888894272`). To publish:
-
-1. Under **Actions -> Publish to PyPI -> Run workflow**, select branch `main` and enter:
-   - `release_tag`: `v0.2.0`
-   - `reviewed_commit`: `6b6ec3faf98c8cee97babce117a8d3ddf456b177`
-2. Inspect the `build` job artifacts/checksums and approve the `pypi` environment deployment.
-3. Verify installation in a fresh venv and publish the draft GitHub release:
+Annotated tag `v0.2.0` (`38a92cda56f151964ef9550020a7a139e3128227`) points to reviewed commit `6b6ec3faf98c8cee97babce117a8d3ddf456b177`, and **`0.2.0` is published on PyPI** (with `v0.2.0a1` preserved as an unpublished historical alpha checkpoint). Verification command:
    ```sh
    python -m pip install ai-research-orchestrator==0.2.0
    research --version

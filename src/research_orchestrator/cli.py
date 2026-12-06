@@ -23,6 +23,8 @@ from .runtime_state import (
     ensure_runtime_schema,
     get_provider_capacity,
     get_run_control,
+    list_decisions,
+    record_decision,
     remove_dependency,
     runtime_tables_present,
     seed_default_agents,
@@ -82,11 +84,17 @@ def parser():
     c.add_argument("--on", required=True, help="Dependency task ID")
     c.add_argument("--remove", action="store_true")
 
-    c = ts.add_parser("configure", help="Configure priority, preferences, and review settings")
+    c = ts.add_parser("configure", help="Configure priority, preferences, capabilities, and delegated acceptance")
     c.add_argument("id")
     c.add_argument("--priority", type=int)
     c.add_argument("--type", dest="task_type")
     c.add_argument("--prefer-agents", help="Comma-separated ordered preferred agents")
+    c.add_argument("--require-capabilities", help="Comma-separated required implementation capabilities")
+    c.add_argument("--review-capabilities", help="Comma-separated required review capabilities")
+    c.add_argument("--supervision-capabilities", help="Comma-separated required AI supervisor capabilities")
+    c.add_argument("--fallback-policy", choices=("allow_any_capable", "wait_for_capable", "preferred_only", "fail_fast"))
+    c.add_argument("--delegated-acceptance", choices=("ai_reviewed_delegated", "human_approved_only", "unreviewed_allowed"))
+    c.add_argument("--decision-policy", choices=("supervisor_routine", "human_only"))
     c.add_argument("--max-attempts", type=int)
     c.add_argument("--max-review-cycles", type=int)
     rev_grp = c.add_mutually_exclusive_group()
@@ -177,6 +185,7 @@ def parser():
     c.add_argument("--max-concurrency", type=int, default=1)
     c.add_argument("--max-attempts", type=int, default=3)
     c.add_argument("--max-review-cycles", type=int, default=2)
+    c.add_argument("--max-supervision-decisions", type=int, default=2)
     c.add_argument("--attempt-timeout", type=int, default=1800)
     c.add_argument("--isolation", choices=("worktree", "shared"), default="worktree")
     c.add_argument("--integration", choices=("branch-only", "fast-forward"), default="branch-only")
@@ -198,6 +207,20 @@ def parser():
     c = sub.add_parser("overnight-report", help="Summarize autonomous execution, failovers, and reviews")
     c.add_argument("--run-id")
     c.add_argument("--format", choices=("text", "json"), default="text")
+
+    d = sub.add_parser("decisions", help="Inspect or record autonomous/supervisor scientific decisions")
+    ds = d.add_subparsers(dest="action", required=True)
+    dl = ds.add_parser("list")
+    dl.add_argument("--task")
+    dl.add_argument("--format", choices=("text", "json"), default="text")
+    dr = ds.add_parser("record")
+    dr.add_argument("task_id")
+    dr.add_argument("--type", dest="decision_type", required=True)
+    dr.add_argument("--outcome", required=True)
+    dr.add_argument("--rationale", required=True)
+    dr.add_argument("--actor", default="researcher")
+    dr.add_argument("--actor-kind", choices=("supervisor_ai", "scheduler_policy", "human"), default="human")
+    dr.add_argument("--resolve", action="store_true", help="Clear needs_human_decision flag on the task")
 
     g = sub.add_parser("github", help="Opt-in GitHub status synchronization")
     gs = g.add_subparsers(dest="action", required=True)
@@ -258,6 +281,12 @@ def main(argv=None):
                     priority=args.priority,
                     task_type=args.task_type,
                     preferred_agents=_split_csv(args.prefer_agents),
+                    required_capabilities=_split_csv(args.require_capabilities),
+                    review_required_capabilities=_split_csv(args.review_capabilities),
+                    supervision_required_capabilities=_split_csv(args.supervision_capabilities),
+                    fallback_policy=args.fallback_policy,
+                    delegated_acceptance_mode=args.delegated_acceptance,
+                    autonomous_decision_policy=args.decision_policy,
                     max_attempts=args.max_attempts,
                     max_review_cycles=args.max_review_cycles,
                     review_required=rev_req,
@@ -343,7 +372,11 @@ def main(argv=None):
                 for cfg in configs:
                     adapter = build_adapter_from_config(cfg)
                     avail = adapter.check_availability()
-                    pre = adapter.preflight_billing(pol, agent_spend_cap=float(cfg.get("max_additional_spend", 0.0)))
+                    pre = adapter.preflight_billing(
+                        pol,
+                        agent_billing_mode=str(cfg.get("billing_mode", "subscription_only")),
+                        agent_spend_cap=float(cfg.get("max_additional_spend", 0.0)),
+                    )
                     diag.append(
                         {
                             "name": cfg["name"],
@@ -397,6 +430,7 @@ def main(argv=None):
                 max_concurrency=args.max_concurrency,
                 max_attempts_per_task=args.max_attempts,
                 max_review_cycles=args.max_review_cycles,
+                max_supervision_decisions_per_task=args.max_supervision_decisions,
                 attempt_timeout_seconds=args.attempt_timeout,
                 workspace_isolation=args.isolation,
                 integration_policy=args.integration,
@@ -435,6 +469,30 @@ def main(argv=None):
                 output(rep)
             else:
                 print(format_overnight_report(rep))
+        elif args.command == "decisions":
+            if args.action == "list":
+                rows = list_decisions(s, tid=args.task)
+                if args.format == "json":
+                    output(rows)
+                else:
+                    for item in rows:
+                        esc = " [ESCALATED]" if item["escalated_to_human"] else ""
+                        print(f"{item['id']} {item['task']} rev={item['prompt_revision']} {item['decision_type']} -> {item['outcome']} ({item['actor']}){esc}")
+                    if not rows:
+                        print("No decisions recorded")
+            elif args.action == "record":
+                t_info = next((x for x in s.status() if x["id"] == args.task_id), None)
+                if t_info is None:
+                    raise ResearchError(f"Unknown task: {args.task_id}")
+                rec = record_decision(
+                    s, tid=args.task_id, prompt_revision=int(t_info["revision"]),
+                    decision_type=args.decision_type, actor=args.actor,
+                    actor_kind=args.actor_kind, outcome=args.outcome, rationale=args.rationale,
+                    escalated_to_human=False, resolved=True,
+                )
+                if args.resolve:
+                    configure_task(s, args.task_id, needs_human_decision=False, human_decision_reason="")
+                output(rec)
         elif args.command == "github":
             output(github_run(s, args))
         elif args.command == "proof":

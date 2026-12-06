@@ -3,8 +3,8 @@
 ## Milestone 1 — v0.1.0 (Published)
 - Local-first SQLite task/prompt/handoff/review/approval workflow (`research`), bundled `ResearchProof`, and `privacy-scan` (`0.1.0`, `995cb35`).
 
-## Milestone 2 — v0.2.0 Stabilization & GitHub Sync (Prepared / Tagged `v0.2.0`)
-- Opt-in one-way GitHub Issues and Projects V2 status export (`github plan`, `reconcile`, `apply`), PR #6 audit hardening (A01–A13), PR #11 onboarding docs, live disposable GitHub verification, and `v0.2.0` release preparation (`6b6ec3f`).
+## Milestone 2 — v0.2.0 Stabilization & GitHub Sync (Published on PyPI)
+- Opt-in one-way GitHub Issues and Projects V2 status export (`github plan`, `reconcile`, `apply`), PR #6 audit hardening (A01–A13), PR #11 onboarding docs, live disposable GitHub verification, and `v0.2.0` PyPI release (`6b6ec3f`, `v0.2.0a1` kept as unpublished alpha checkpoint).
 
 ## Milestone 3 — v0.3 (`0.3.0.dev0`): Autonomous Capacity-Aware Multi-Agent Execution (Milestones A–G)
 - **Milestone A (Feasibility):** Verified compatibility matrix for Claude Code, OpenAI Codex, Google Antigravity (`agy`), and Gemini CLI ([provider-compatibility.md](../provider-compatibility.md)).

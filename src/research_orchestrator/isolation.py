@@ -149,9 +149,9 @@ def prepare_task_workspace(
                 base_branch=base_branch,
                 start_commit=head_commit(wt_path) or base_commit,
             )
-        _run_git(root, ["worktree", "remove", "--force", str(wt_path)], check=False)
-        if wt_path.exists():
-            shutil.rmtree(wt_path, ignore_errors=True)
+        raise ResearchError(
+            f"Refusing to overwrite unexpected existing worktree path for {tid}; inspect manually before retrying"
+        )
 
     _run_git(root, ["worktree", "prune"], check=False)
     if branch_exists(root, task_branch):

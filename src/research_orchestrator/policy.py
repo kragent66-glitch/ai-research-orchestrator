@@ -11,6 +11,17 @@ from .store import ResearchError
 
 VALID_ISOLATION_MODES = ("worktree", "shared")
 VALID_INTEGRATION_POLICIES = ("branch-only", "fast-forward")
+VALID_FALLBACK_POLICIES = ("allow_any_capable", "wait_for_capable", "preferred_only", "fail_fast")
+VALID_DELEGATED_ACCEPTANCE_MODES = ("ai_reviewed_delegated", "human_approved_only", "unreviewed_allowed")
+VALID_DECISION_POLICIES = ("supervisor_routine", "human_only")
+
+CAPABILITY_LITERATURE_REVIEW = "literature_review"
+CAPABILITY_MATHEMATICAL_ANALYSIS = "mathematical_analysis"
+CAPABILITY_ADVANCED_MATH = "advanced_mathematical_reasoning"
+CAPABILITY_SOFTWARE_IMPLEMENTATION = "software_implementation"
+CAPABILITY_NUMERICAL_EXPERIMENTS = "numerical_experiments"
+CAPABILITY_VERIFICATION = "verification"
+CAPABILITY_SUPERVISION = "supervision"
 
 CONFLICTING_API_ENV_VARS: dict[str, tuple[str, ...]] = {
     "claude": (
@@ -41,10 +52,24 @@ CONFLICTING_API_ENV_VARS: dict[str, tuple[str, ...]] = {
 }
 
 DEFAULT_CAPABILITIES: dict[str, tuple[str, ...]] = {
-    "claude": ("literature_review", "mathematical_analysis", "software_implementation", "numerical_experiments", "verification"),
-    "codex": ("software_implementation", "numerical_experiments", "mathematical_analysis", "verification"),
-    "antigravity": ("software_implementation", "literature_review", "verification"),
-    "gemini": ("literature_review", "mathematical_analysis", "verification"),
+    "claude": (
+        CAPABILITY_LITERATURE_REVIEW,
+        CAPABILITY_MATHEMATICAL_ANALYSIS,
+        CAPABILITY_ADVANCED_MATH,
+        CAPABILITY_SOFTWARE_IMPLEMENTATION,
+        CAPABILITY_NUMERICAL_EXPERIMENTS,
+        CAPABILITY_VERIFICATION,
+        CAPABILITY_SUPERVISION,
+    ),
+    "codex": (
+        CAPABILITY_SOFTWARE_IMPLEMENTATION,
+        CAPABILITY_NUMERICAL_EXPERIMENTS,
+        CAPABILITY_MATHEMATICAL_ANALYSIS,
+        CAPABILITY_VERIFICATION,
+        CAPABILITY_SUPERVISION,
+    ),
+    "antigravity": (CAPABILITY_SOFTWARE_IMPLEMENTATION, CAPABILITY_LITERATURE_REVIEW, CAPABILITY_VERIFICATION),
+    "gemini": (CAPABILITY_LITERATURE_REVIEW, CAPABILITY_MATHEMATICAL_ANALYSIS, CAPABILITY_VERIFICATION),
 }
 
 DEFAULT_QUOTA_GROUPS: dict[str, str] = {
@@ -55,10 +80,12 @@ DEFAULT_QUOTA_GROUPS: dict[str, str] = {
 }
 
 _SENSITIVE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----"), "[REDACTED-PRIVATE-KEY]"),
+    (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"), "[REDACTED-PRIVATE-KEY]"),
+    (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"), "[REDACTED-PRIVATE-KEY-BEGIN]"),
+    (re.compile(r"-----END [A-Z0-9 ]*PRIVATE KEY-----"), "[REDACTED-PRIVATE-KEY-END]"),
     (re.compile(r"\b(?:sk-ant-[A-Za-z0-9_-]{12,}|sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|pypi-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{25,}|AKIA[A-Z0-9]{16})\b"), "[REDACTED-TOKEN]"),
     (re.compile(r"(?i)\b(authorization\s*[:=]\s*bearer\s+)[^\s\"']+"), r"\1[REDACTED]"),
-    (re.compile(r'''(?i)\b(api[_-]?key|auth[_-]?token|access[_-]?token|password|secret[_-]?key)\s*([:=])\s*["']?[^\s"'<>]{8,}["']?'''), r"\1\2[REDACTED]"),
+    (re.compile(r'''(?i)(["']?\b(?:api[_-]?key|auth[_-]?token|access[_-]?token|refresh[_-]?token|client[_-]?secret|password|secret(?:[_-]?key)?|token)\b["']?\s*[:=]\s*["']?)(?!\[REDACTED)[^\s"',<>]{8,}(["']?)'''), r"\1[REDACTED]\2"),
     (re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"), "[REDACTED-EMAIL]"),
     (re.compile(r'(?i)("?(?:orgId|orgName|organization_id|account_id)"?\s*:\s*")([^"]+)(")'), r"\1[REDACTED-ORG]\3"),
     (re.compile(r"/Users/[A-Za-z0-9_.-]+"), "/Users/[REDACTED]"),
@@ -88,6 +115,7 @@ class ExecutionPolicy:
     max_concurrency: int = 1
     max_attempts_per_task: int = 3
     max_review_cycles: int = 2
+    max_supervision_decisions_per_task: int = 2
     attempt_timeout_seconds: int = 1800
     lease_ttl_seconds: int = 120
     heartbeat_interval_seconds: int = 15
@@ -114,6 +142,8 @@ class ExecutionPolicy:
             raise ResearchError("max_attempts_per_task must be at least 1")
         if self.max_review_cycles < 0:
             raise ResearchError("max_review_cycles must be non-negative")
+        if self.max_supervision_decisions_per_task < 0:
+            raise ResearchError("max_supervision_decisions_per_task must be non-negative")
         if self.attempt_timeout_seconds < 1:
             raise ResearchError("attempt_timeout_seconds must be positive")
         if self.lease_ttl_seconds < 10:
@@ -147,6 +177,7 @@ class ExecutionPolicy:
             max_concurrency=int(raw.get("max_concurrency", 1)),
             max_attempts_per_task=int(raw.get("max_attempts_per_task", 3)),
             max_review_cycles=int(raw.get("max_review_cycles", 2)),
+            max_supervision_decisions_per_task=int(raw.get("max_supervision_decisions_per_task", 2)),
             attempt_timeout_seconds=int(raw.get("attempt_timeout_seconds", 1800)),
             lease_ttl_seconds=int(raw.get("lease_ttl_seconds", 120)),
             heartbeat_interval_seconds=int(raw.get("heartbeat_interval_seconds", 15)),
