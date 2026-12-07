@@ -1,0 +1,75 @@
+\documentclass[11pt]{article}
+\usepackage{amsmath,amsthm,booktabs}
+\newtheorem{theorem}{Theorem}
+\newtheorem{assumption}{Assumption}
+
+\title{Capacity-Constrained Dispatch Under Stochastic Arrival Windows}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+We study a capacity-constrained dispatch problem in which jobs arrive stochastically and must be assigned to heterogeneous servers before service deadlines.
+We formulate a two-stage stochastic program, derive a structural threshold characterization for optimal routing, and validate an approximation policy on synthetic instances.
+\end{abstract}
+
+\section{Introduction}
+In this paper, we delve into the pivotal and multifaceted challenge of stochastic dispatch in service operations.
+Our work sheds light on the intricate interplay between server capacity and arrival uncertainty.
+Short sentences appear here. They sound abrupt. Readers notice this rhythm.
+Existing studies \cite{smith2020dispatch} address deterministic capacities, and our formulation captures joint arrival-window uncertainty.
+Specifically, we bridge the gap by characterizing optimal threshold rules when $c_{i,j}^{(k)}$ represents tier-$k$ cost under state $x_{i,t}^{(m)}$ and penalty $\lambda_{i,j,k}$ and weight $\alpha_{m,n}$ and buffer $\beta_{i,t}$ and cap $\gamma_k$ and slack $\delta_j$ and queue $\theta_i$ and horizon $T$.
+
+Our main contributions are as follows:
+\begin{enumerate}
+\item We formulate a stochastic dispatch model capturing heterogeneous capacity and arrival windows.
+\item We establish a monotone threshold structure for optimal dispatch policies.
+\item We demonstrate a worst-case optimality gap bound below 4.5\% on our synthetic benchmark.
+\end{enumerate}
+
+\section{Literature Review}
+Prior work by \cite{smith2020dispatch} studies deterministic scheduling under fixed server pools.
+By contrast, \cite{lee2022stochastic} examines single-class queueing control without deadline penalties.
+
+\section{Model Formulation}
+\subsection{Problem Setup}
+We consider a discrete-time horizon $t \in \{1, \dots, T\}$ with server pool $S$ and arrival rate $\mu_t$.
+
+\subsection{Minor Notation Note}
+Let $c_{i,j}^{(k)}$ denote the unit assignment cost.
+
+\section{Theoretical Analysis}
+\begin{assumption}\label{assump:convex}
+Holding and tardiness cost functions $h_t(\cdot)$ are convex and nondecreasing on $\mathbb{R}_+$.
+\end{assumption}
+
+\begin{theorem}\label{thm:threshold}
+Under Assumption~\ref{assump:convex}, there exists a state-dependent threshold $\tau_t^*$ such that dispatching is optimal if and only if backlog exceeds $\tau_t^*$.
+\end{theorem}
+\begin{proof}
+By convexity of the recourse value function established in Electronic Companion Appendix~\ref{app:proof_threshold}, the marginal benefit of dispatch is nondecreasing in backlog.
+\end{proof}
+
+\section{Numerical Study}
+Table~\ref{tab:synth} reports exact optimal costs and heuristic gaps relative to the exact optimal offline benchmark across 40 synthetic instances.
+Notice that internal saved solution logs from previous run checkpoints are omitted in final reporting, though one reference remains here for assessment testing.
+
+\begin{table}[h]
+\centering
+\caption{Synthetic benchmark results comparing exact optimal cost and threshold heuristic across 40 instances.}
+\label{tab:synth}
+\begin{tabular}{lrrr}
+\toprule
+Regime & Exact Optimal & Heuristic & Optimality Gap (\%) \\
+\midrule
+Low Load & 102.4 & 105.0 & 2.54\% \\
+High Load & 214.8 & 223.9 & 4.24\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Conclusion}
+We developed a threshold-based dispatch policy for stochastic arrival windows and established structural guarantees under convex holding costs.
+Limitations include single-tier server pools and stationary service times.
+
+\end{document}

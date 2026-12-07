@@ -1,0 +1,3 @@
+Synthetic dispatch experiment summary (40 instances):
+Low Load: exact_optimal=102.4, heuristic=105.0, gap=2.54%
+High Load: exact_optimal=214.8, heuristic=223.9, gap=4.24%

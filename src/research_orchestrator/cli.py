@@ -12,6 +12,32 @@ from researchproof.cli import main as proof_main
 
 from . import __version__
 from .adapters import build_adapter_from_config
+from .editorial import (
+    accept_editorial_pass,
+    editorial_status,
+    flag_scientific_concern,
+    generate_editorial_report,
+    init_editorial,
+    rework_editorial_pass,
+    run_assessment,
+    start_editorial_pass,
+    verify_editorial_pass,
+)
+from .editorial_standards import (
+    import_reference_standards,
+    import_standards_markdown,
+    resolve_standards,
+    set_standards_override,
+    validate_standards,
+)
+from .editorial_state import (
+    EDITORIAL_PASS_TYPES,
+    RESEARCH_PHASES,
+    get_lifecycle,
+    list_lifecycle_history,
+    recommend_lifecycle_phase,
+    set_lifecycle_phase,
+)
 from .github_sync import run as github_run
 from .policy import ExecutionPolicy
 from .privacy import scan
@@ -271,8 +297,141 @@ def parser():
     rec.add_argument("--node-id", help="Inspected issue node ID for an explicit association")
     rec.add_argument("--attempt", help="Pending creation attempt shown in the current plan")
 
+    _register_lifecycle_parser(sub)
+    _register_editorial_parser(sub)
+
     sub.add_parser("proof", help="Run bundled ResearchProof (see research proof --help)", add_help=False)
     return p
+
+
+def _register_lifecycle_parser(sub) -> None:
+    lc = sub.add_parser("lifecycle", help="Inspect or manage persistent research lifecycle phases")
+    lcs = lc.add_subparsers(dest="action", required=True)
+
+    c = lcs.add_parser("status")
+    c.add_argument("--project", default="default")
+    c.add_argument("--format", choices=("text", "json"), default="text")
+
+    c = lcs.add_parser("set", help="Explicitly transition lifecycle phase as a human researcher")
+    c.add_argument("phase", choices=RESEARCH_PHASES)
+    c.add_argument("--researcher", required=True)
+    c.add_argument("--reason", required=True)
+    c.add_argument("--project", default="default")
+    c.add_argument("--format", choices=("text", "json"), default="text")
+
+    c = lcs.add_parser("recommend", help="Record an AI recommendation for a phase transition without applying it")
+    c.add_argument("phase", choices=RESEARCH_PHASES)
+    c.add_argument("--actor", required=True)
+    c.add_argument("--evidence", required=True)
+    c.add_argument("--project", default="default")
+    c.add_argument("--format", choices=("text", "json"), default="text")
+
+    c = lcs.add_parser("history")
+    c.add_argument("--project", default="default")
+    c.add_argument("--format", choices=("text", "json"), default="text")
+
+
+def _register_editorial_parser(sub) -> None:
+    ed = sub.add_parser("editorial", help="Academic editorial refinement, standards, assessment, and verification")
+    eds = ed.add_subparsers(dest="action", required=True)
+
+    c = eds.add_parser("init", help="Configure manuscript, standards, and journal profile for editorial workflow")
+    c.add_argument("--manuscript", type=Path)
+    c.add_argument("--companion", type=Path)
+    c.add_argument("--proof-ledger", type=Path)
+    c.add_argument("--project", default="default")
+    c.add_argument("--standards-file", type=Path)
+    c.add_argument("--use-reference-standards", action="store_true")
+    c.add_argument("--journal", default="")
+    c.add_argument("--format", choices=("text", "json"), default="text")
+
+    st = eds.add_parser("standards", help="Inspect, import, configure, and validate layered writing standards")
+    sts = st.add_subparsers(dest="std_action", required=True)
+
+    c = sts.add_parser("show")
+    c.add_argument("--project", default="default")
+    c.add_argument("--format", choices=("text", "json"), default="text")
+
+    c = sts.add_parser("import")
+    c.add_argument("--layer", choices=("researcher", "project", "journal"), required=True)
+    src_grp = c.add_mutually_exclusive_group(required=True)
+    src_grp.add_argument("--file", type=Path)
+    src_grp.add_argument("--use-reference", action="store_true")
+    c.add_argument("--name")
+    c.add_argument("--project", default="default")
+    c.add_argument("--format", choices=("text", "json"), default="text")
+
+    c = sts.add_parser("set")
+    c.add_argument("--layer", choices=("researcher", "project", "journal"), required=True)
+    c.add_argument("--key", required=True)
+    c.add_argument("--value", required=True)
+    c.add_argument("--project", default="default")
+    c.add_argument("--format", choices=("text", "json"), default="text")
+
+    c = sts.add_parser("validate")
+    c.add_argument("--project", default="default")
+    c.add_argument("--format", choices=("text", "json"), default="text")
+
+    c = eds.add_parser("assess", help="Perform 10-dimension editorial assessment before modifying manuscript")
+    c.add_argument("--manuscript", type=Path)
+    c.add_argument("--companion", type=Path)
+    c.add_argument("--sections", help="Comma-separated section names to scope assessment")
+    c.add_argument("--project", default="default")
+    c.add_argument("--format", choices=("text", "json"), default="text")
+
+    c = eds.add_parser("start", help="Start a targeted or comprehensive editorial pass with baseline and paired verification")
+    c.add_argument("--pass-type", choices=sorted(EDITORIAL_PASS_TYPES), required=True)
+    c.add_argument("--manuscript", type=Path)
+    c.add_argument("--companion", type=Path)
+    c.add_argument("--sections", help="Comma-separated section names to target")
+    c.add_argument("--proof-ledger", type=Path)
+    c.add_argument("--project", default="default")
+    c.add_argument("--max-attempts", type=int, default=3)
+    c.add_argument("--max-review-cycles", type=int, default=2)
+    c.add_argument("--activate-editorial", action="store_true")
+    c.add_argument("--researcher")
+    c.add_argument("--note", default="")
+    c.add_argument("--format", choices=("text", "json"), default="text")
+
+    c = eds.add_parser("status", help="Inspect editorial passes, lifecycle state, and standards configuration")
+    c.add_argument("--pass-id")
+    c.add_argument("--project", default="default")
+    c.add_argument("--format", choices=("text", "json"), default="text")
+
+    c = eds.add_parser("verify", help="Run post-editorial scientific preservation and ResearchProof verification")
+    c.add_argument("pass_id")
+    c.add_argument("--notation-map", type=Path)
+    c.add_argument("--build-pdf", action="store_true")
+    c.add_argument("--format", choices=("text", "json"), default="text")
+
+    c = eds.add_parser("report", help="Generate all 9 deliverables for an editorial pass")
+    c.add_argument("pass_id")
+    c.add_argument("--output-dir", type=Path)
+    c.add_argument("--format", choices=("text", "json"), default="text")
+
+    c = eds.add_parser("accept", help="Record researcher acceptance after verification and independent review")
+    c.add_argument("pass_id")
+    c.add_argument("--researcher", required=True)
+    c.add_argument("--note", required=True)
+    c.add_argument("--handoff-id", type=int)
+    c.add_argument("--format", choices=("text", "json"), default="text")
+
+    c = eds.add_parser("rework", help="Request rework on an editorial pass without losing revision history")
+    c.add_argument("pass_id")
+    c.add_argument("--researcher", required=True)
+    c.add_argument("--reason", required=True)
+    c.add_argument("--sections")
+    c.add_argument("--format", choices=("text", "json"), default="text")
+
+    c = eds.add_parser("flag-scientific", help="Create a separate scientific task when editorial work reveals a scientific issue")
+    c.add_argument("pass_id")
+    c.add_argument("--title", required=True)
+    c.add_argument("--objective", required=True)
+    c.add_argument("--acceptance", required=True)
+    c.add_argument("--actor", default="editorial_agent")
+    c.add_argument("--return-to-scientific", action="store_true")
+    c.add_argument("--researcher")
+    c.add_argument("--format", choices=("text", "json"), default="text")
 
 
 def _split_csv(value: str | None) -> list[str] | None:
@@ -593,9 +752,186 @@ def main(argv=None):
                 output(rec)
         elif args.command == "github":
             output(github_run(s, args))
+        elif args.command == "lifecycle":
+            _handle_lifecycle(s, args)
+        elif args.command == "editorial":
+            _handle_editorial(s, args)
         elif args.command == "proof":
             raise ResearchError("Use research proof as the first subcommand; provide explicit ledger paths")
         return 0
     except (OSError, ValueError, sqlite3.Error, RuntimeError) as exc:
         print(f"research: {exc}", file=sys.stderr)
         return 2
+
+
+def _handle_lifecycle(s: Store, args) -> None:
+    if args.action == "status":
+        res = get_lifecycle(s, project=args.project)
+        if args.format == "json":
+            output(res)
+        else:
+            print(f"Project: {res['project']} | Phase: {res['phase']} | By: {res.get('updated_by') or '-'}")
+            for rec in res.get("pending_recommendations", []):
+                print(f"  [recommendation #{rec['id']}] -> {rec['to_phase']} by {rec['actor']}: {rec['rationale']}")
+    elif args.action == "set":
+        res = set_lifecycle_phase(
+            s,
+            args.phase,
+            actor=args.researcher,
+            actor_kind="human",
+            reason=args.reason,
+            project=args.project,
+        )
+        if args.format == "json":
+            output(res)
+        else:
+            print(f"Lifecycle phase for '{res['project']}' set to {res['phase']} by {res['updated_by']}")
+    elif args.action == "recommend":
+        res = recommend_lifecycle_phase(
+            s,
+            args.phase,
+            actor=args.actor,
+            evidence=args.evidence,
+            project=args.project,
+        )
+        if args.format == "json":
+            output(res)
+        else:
+            print(f"Recorded AI recommendation #{res['id']} to transition to {res['recommended_phase']} (not applied)")
+    elif args.action == "history":
+        rows = list_lifecycle_history(s, project=args.project)
+        if args.format == "json":
+            output(rows)
+        else:
+            for item in rows:
+                print(f"#{item['id']} [{item['status']}] {item.get('from_phase') or '-'} -> {item['to_phase']} ({item['actor_kind']}:{item['actor']})")
+            if not rows:
+                print("No lifecycle transitions recorded")
+
+
+def _handle_editorial(s: Store, args) -> None:
+    if args.action == "init":
+        res = init_editorial(
+            s,
+            manuscript_path=args.manuscript,
+            companion_path=args.companion,
+            proof_ledger_path=args.proof_ledger,
+            project=args.project,
+            standards_file=args.standards_file,
+            use_reference_standards=args.use_reference_standards,
+            journal=args.journal,
+        )
+        if args.format == "json":
+            output(res)
+        else:
+            print(f"Initialized editorial config for '{args.project}' (phase={res['lifecycle']['phase']}, standards_hash={res['standards']['standards_hash'][:12]})")
+    elif args.action == "standards":
+        if args.std_action == "show":
+            res = resolve_standards(s, project=args.project)
+            output(res) if args.format == "json" else print(json.dumps({"project": res["project"], "journal": res["journal"], "standards_hash": res["standards_hash"], "layers": sorted(res["layers"].keys()), "effective": res["effective"]}, indent=2))
+        elif args.std_action == "import":
+            if args.use_reference:
+                res = import_reference_standards(s, layer=args.layer, project=args.project)
+            else:
+                res = import_standards_markdown(s, args.layer, args.file, project=args.project, name=args.name)
+            output(res) if args.format == "json" else print(f"Imported standards into layer '{args.layer}' (sha256={res['sha256'][:12]})")
+        elif args.std_action == "set":
+            res = set_standards_override(s, args.layer, args.key, args.value, project=args.project)
+            output(res) if args.format == "json" else print(f"Updated {args.layer}.{args.key} (standards_hash={res['standards_hash'][:12]})")
+        elif args.std_action == "validate":
+            res = validate_standards(s, project=args.project)
+            output(res) if args.format == "json" else print(f"Standards valid={res['valid']} (hash={res['standards_hash'][:12]})")
+    elif args.action == "assess":
+        res = run_assessment(
+            s,
+            manuscript_path=args.manuscript,
+            companion_path=args.companion,
+            sections=_split_csv(args.sections),
+            project=args.project,
+        )
+        if args.format == "json":
+            output(res)
+        else:
+            print(f"Assessment {res['assessment_id']} saved to {res['report_path']}")
+            for step in res["revision_plan"]:
+                print(f"  {step['priority']}. [{step['status']}] {step['recommended_pass']} ({step['capability_tier']}): {'; '.join(step['findings'])}")
+    elif args.action == "start":
+        res = start_editorial_pass(
+            s,
+            pass_type=args.pass_type,
+            manuscript_path=args.manuscript,
+            companion_path=args.companion,
+            sections=_split_csv(args.sections),
+            proof_ledger_path=args.proof_ledger,
+            project=args.project,
+            max_attempts=args.max_attempts,
+            max_review_cycles=args.max_review_cycles,
+            researcher=args.researcher,
+            activate_editorial=args.activate_editorial,
+            note=args.note,
+        )
+        if args.format == "json":
+            output(res)
+        else:
+            p = res["pass"]
+            print(f"Started editorial pass {p['id']} ({p['pass_type']}) | edit={p['edit_task_id']} verify={p['verify_task_id']} baseline={p['baseline_id']} tier={res['capability_tier']}")
+    elif args.action == "status":
+        res = editorial_status(s, pass_id=args.pass_id, project=args.project)
+        if args.format == "json":
+            output(res)
+        else:
+            if args.pass_id:
+                p = res["pass"]
+                print(f"{p['id']} [{p['status']}] {p['pass_type']} | edit={p['edit_task_id']} verify={p['verify_task_id']} baseline={p['baseline_id']}")
+            else:
+                print(f"Lifecycle: {res['lifecycle']['phase']} | Passes: {len(res['passes'])}")
+                for p in res["passes"]:
+                    print(f"  {p['id']} [{p['status']}] {p['pass_type']} | edit={p['edit_task_id']} verify={p['verify_task_id']}")
+    elif args.action == "verify":
+        res = verify_editorial_pass(
+            s,
+            args.pass_id,
+            notation_map_path=args.notation_map,
+            build_pdf=args.build_pdf,
+        )
+        if args.format == "json":
+            output(res)
+        else:
+            v = res["verification"]
+            print(f"Verified {res['pass_id']}: modified={v['manuscript_modified']} status={v['comparison']['scientific_equivalence_status']}")
+    elif args.action == "report":
+        res = generate_editorial_report(s, args.pass_id, output_dir=args.output_dir)
+        if args.format == "json":
+            output(res)
+        else:
+            print(f"Generated 9 deliverables for {res['pass_id']} in {res['deliverables_dir']}")
+    elif args.action == "accept":
+        res = accept_editorial_pass(
+            s,
+            args.pass_id,
+            researcher=args.researcher,
+            note=args.note,
+            handoff_id=args.handoff_id,
+        )
+        output(res) if args.format == "json" else print(f"Accepted editorial pass {res['id']}")
+    elif args.action == "rework":
+        res = rework_editorial_pass(
+            s,
+            args.pass_id,
+            researcher=args.researcher,
+            reason=args.reason,
+            sections=_split_csv(args.sections),
+        )
+        output(res) if args.format == "json" else print(f"Requested rework for {args.pass_id} (prompt revision {res['new_prompt_revision']})")
+    elif args.action == "flag-scientific":
+        res = flag_scientific_concern(
+            s,
+            args.pass_id,
+            title=args.title,
+            objective=args.objective,
+            acceptance=args.acceptance,
+            actor=args.actor,
+            return_to_scientific=args.return_to_scientific,
+            researcher=args.researcher,
+        )
+        output(res) if args.format == "json" else print(f"Flagged scientific concern -> created task {res['scientific_task_id']}")
