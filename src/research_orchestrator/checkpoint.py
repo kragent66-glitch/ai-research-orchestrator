@@ -163,8 +163,12 @@ def parse_review_verdict(raw_output: str) -> tuple[str, str]:
         return "inconclusive", "Malformed <<<ARO_REVIEW_JSON>>> payload; treated conservatively as inconclusive."
     if not isinstance(parsed, dict):
         return "inconclusive", "Non-object review payload; treated conservatively as inconclusive."
-    decision = str(parsed.get("decision", "")).strip().casefold()
-    note = redact_sensitive(str(parsed.get("note", "")).strip())
+    raw_decision = parsed.get("decision")
+    raw_note = parsed.get("note")
+    if not isinstance(raw_decision, str) or not isinstance(raw_note, str):
+        return "inconclusive", "Invalid or non-string review verdict fields; treated conservatively as inconclusive."
+    decision = raw_decision.strip().casefold()
+    note = redact_sensitive(raw_note.strip())
     if decision not in ("pass", "fail", "inconclusive") or not note:
         return "inconclusive", "Incomplete review verdict fields; treated conservatively as inconclusive."
     return decision, note[:500]

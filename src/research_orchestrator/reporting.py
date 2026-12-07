@@ -10,6 +10,7 @@ from .runtime_state import (
     ensure_runtime_schema,
     get_provider_capacity,
     get_task_settings_map,
+    list_decisions,
     runtime_tables_present,
 )
 from .store import Store
@@ -118,17 +119,38 @@ def overnight_report(
             conflicts.append({"task": cp["task"], "conflicts": cc})
 
     awaiting_review = [t["id"] for t in tasks if t["status"] == "review"]
-    completed_verified = [
+    ai_reviewed = sorted(
         t["id"]
         for t in tasks
-        if t["status"] == "approved"
-        or (t["status"] == "review" and t.get("review_decisions") and all(d == "pass" for d in t["review_decisions"]))
-    ]
+        if t["status"] in ("review", "approved")
+        and t.get("review_decisions")
+        and all(d == "pass" for d in t["review_decisions"])
+    )
+    delegated_accepted = sorted(
+        t["id"]
+        for t in tasks
+        if t["status"] == "review"
+        and settings_map.get(t["id"], {}).get("delegated_accepted")
+        and settings_map.get(t["id"], {}).get("delegated_accepted_handoff_id") == t.get("handoff_id")
+    )
+    human_approved = sorted(t["id"] for t in tasks if t["status"] == "approved")
+    completed_verified = sorted(set(human_approved) | set(ai_reviewed))
+    decisions_rows = list_decisions(store)
+    if run_id:
+        run_decisions = [d for d in decisions_rows if d.get("run_id") in (run_id, None)]
+    else:
+        run_decisions = decisions_rows
     needing_human = [
         {"task": tid, "reason": cfg["human_decision_reason"]}
         for tid, cfg in sorted(settings_map.items())
         if cfg.get("needs_human_decision")
     ]
+    waiting_capable = sorted(
+        t["id"]
+        for t in tasks
+        if t["status"] in ("ready", "waiting")
+        and settings_map.get(t["id"], {}).get("fallback_policy") == "wait_for_capable"
+    )
     recovery_actions = [
         {"task": e["task"], "action": e["action"], "created": e["created"]}
         for e in events
@@ -166,9 +188,14 @@ def overnight_report(
         "run_id": run_id,
         "run": {k: v for k, v in run_info.items() if k in ("id", "status", "started_at", "ended_at", "deadline_at")} if run_info else None,
         "tasks_attempted": attempted_ids,
-        "tasks_completed_or_verified": sorted(completed_verified),
+        "tasks_completed_or_verified": completed_verified,
+        "tasks_ai_reviewed": ai_reviewed,
+        "tasks_delegated_accepted": delegated_accepted,
+        "tasks_human_approved": human_approved,
+        "tasks_waiting_for_capable_capacity": waiting_capable,
         "tasks_awaiting_review": sorted(awaiting_review),
         "tasks_requiring_human_decision": needing_human,
+        "autonomous_decisions": run_decisions,
         "time_spent_seconds_per_agent": time_per_agent,
         "agent_switches": agent_switches,
         "usage_limit_interruptions": usage_limit_interruptions,
@@ -192,9 +219,9 @@ def format_overnight_report(report: dict[str, Any]) -> str:
     lines = [
         f"Overnight Execution Report (run_id: {report.get('run_id') or 'none'})",
         f"- Attempted tasks ({len(report['tasks_attempted'])}): {', '.join(report['tasks_attempted']) or 'none'}",
-        f"- Verified/Approved ({len(report['tasks_completed_or_verified'])}): {', '.join(report['tasks_completed_or_verified']) or 'none'}",
+        f"- AI-reviewed ({len(report.get('tasks_ai_reviewed', []))}): {', '.join(report.get('tasks_ai_reviewed', [])) or 'none'} | Delegated-accepted ({len(report.get('tasks_delegated_accepted', []))}): {', '.join(report.get('tasks_delegated_accepted', [])) or 'none'} | Human-approved ({len(report.get('tasks_human_approved', []))}): {', '.join(report.get('tasks_human_approved', [])) or 'none'}",
         f"- Awaiting review ({len(report['tasks_awaiting_review'])}): {', '.join(report['tasks_awaiting_review']) or 'none'}",
-        f"- Needs human decision ({len(report['tasks_requiring_human_decision'])})",
+        f"- Autonomous decisions ({len(report.get('autonomous_decisions', []))}) | Needs human decision ({len(report['tasks_requiring_human_decision'])})",
         f"- Time per agent (s): {json.dumps(report['time_spent_seconds_per_agent'])}",
         f"- Agent switches: {len(report['agent_switches'])} | Usage-limit interruptions: {len(report['usage_limit_interruptions'])}",
         f"- Failed attempts: {len(report['failed_attempts'])} | Recovery actions: {len(report['recovery_actions'])}",

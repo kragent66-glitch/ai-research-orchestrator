@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -16,12 +17,15 @@ from research_orchestrator.adapters import (
     CodexAdapter,
     ExecutionOutcome,
     GeminiCLIAdapter,
+    _extract_reset_at_from_events,
     classify_output,
     parse_reset_time,
+    run_streaming_subprocess,
 )
 from research_orchestrator.checkpoint import parse_and_validate_ai_checkpoint, parse_review_verdict
 from research_orchestrator.policy import ExecutionPolicy, detect_conflicting_env, redact_sensitive
 from research_orchestrator.store import ResearchError
+from research_orchestrator.supervision import build_supervision_prompt, is_human_only_escalation, parse_supervisor_decision
 
 
 class PolicyAndRedactionTests(unittest.TestCase):
@@ -148,8 +152,15 @@ class AdapterPreflightAndCommandTests(unittest.TestCase):
         cmd_c = claude.build_command("/usr/bin/claude", req)
         self.assertNotIn("--bare", cmd_c)
         self.assertNotIn("--dangerously-skip-permissions", cmd_c)
+        self.assertNotIn(req.prompt, cmd_c)
         self.assertIn("plan", cmd_c)
+        self.assertIn("--disallowedTools", cmd_c)
         self.assertIn("--resume", cmd_c)
+
+        req_sup = AgentRunRequest(attempt_id="a1b", task_id="T1", prompt="Triage", cwd=Path("."), role="supervise")
+        cmd_c_sup = claude.build_command("/usr/bin/claude", req_sup)
+        self.assertIn("plan", cmd_c_sup)
+        self.assertIn("--disallowedTools", cmd_c_sup)
 
         codex = CodexAdapter()
         cmd_x_impl = codex.build_command("/usr/bin/codex", AgentRunRequest(attempt_id="a2", task_id="T1", prompt="Implement", cwd=Path("."), role="implement"))
@@ -157,6 +168,8 @@ class AdapterPreflightAndCommandTests(unittest.TestCase):
         self.assertIn("workspace-write", cmd_x_impl)
         cmd_x_rev = codex.build_command("/usr/bin/codex", req)
         self.assertEqual(cmd_x_rev[:4], ["/usr/bin/codex", "exec", "resume", "sess-1"])
+        cmd_x_sup = codex.build_command("/usr/bin/codex", req_sup)
+        self.assertIn("read-only", cmd_x_sup)
 
     def test_antigravity_and_gemini_default_disabled_and_refuse_uncertain_billing(self):
         agy = AntigravityAdapter()
@@ -168,6 +181,72 @@ class AdapterPreflightAndCommandTests(unittest.TestCase):
                 pre = gem.preflight_billing(ExecutionPolicy(subscription_only=True))
                 self.assertFalse(pre.eligible)
                 self.assertTrue(pre.requires_interactive_auth)
+
+    def test_paid_preflight_requires_both_policy_and_agent_opt_in(self):
+        paid_policy = ExecutionPolicy(subscription_only=False, max_additional_spend_usd=5.0, allow_paid_fallback=True)
+        with patch.object(ClaudeCodeAdapter, "_binary", return_value="/usr/bin/claude"), \
+             patch.object(CodexAdapter, "_binary", return_value="/usr/bin/codex"), \
+             patch.object(AntigravityAdapter, "_binary", return_value="/usr/bin/agy"), \
+             patch.object(AntigravityAdapter, "_inspect_credit_settings", return_value=(None, "unverified")), \
+             patch.object(GeminiCLIAdapter, "_binary", return_value="/usr/bin/gemini"):
+            with patch("research_orchestrator.adapters._run_probe", return_value=(0, json.dumps({"loggedIn": True, "authMethod": "apiKey"}), "")):
+                claude = ClaudeCodeAdapter()
+                self.assertFalse(claude.preflight_billing(paid_policy, agent_billing_mode="subscription_only", agent_spend_cap=5.0).eligible)
+                self.assertFalse(claude.preflight_billing(paid_policy, agent_billing_mode="paid_authorized", agent_spend_cap=0.0).eligible)
+                ok_c = claude.preflight_billing(paid_policy, agent_billing_mode="paid_authorized", agent_spend_cap=2.0)
+                self.assertTrue(ok_c.eligible)
+                self.assertEqual(ok_c.billing_mode, "paid_authorized")
+
+            with patch("research_orchestrator.adapters._run_probe", return_value=(0, "Logged in using API key", "")):
+                codex = CodexAdapter()
+                self.assertFalse(codex.preflight_billing(paid_policy, agent_billing_mode="subscription_only", agent_spend_cap=5.0).eligible)
+                self.assertFalse(codex.preflight_billing(paid_policy, agent_billing_mode="paid_authorized", agent_spend_cap=0.0).eligible)
+                ok_x = codex.preflight_billing(paid_policy, agent_billing_mode="paid_authorized", agent_spend_cap=2.0)
+                self.assertTrue(ok_x.eligible)
+
+            with patch("research_orchestrator.adapters._run_probe", return_value=(0, "1.0.0", "")):
+                agy = AntigravityAdapter()
+                self.assertFalse(agy.preflight_billing(paid_policy, agent_billing_mode="subscription_only", agent_spend_cap=5.0).eligible)
+                self.assertFalse(agy.preflight_billing(paid_policy, agent_billing_mode="paid_authorized", agent_spend_cap=0.0).eligible)
+                self.assertTrue(agy.preflight_billing(paid_policy, agent_billing_mode="paid_authorized", agent_spend_cap=2.0).eligible)
+
+                gem = GeminiCLIAdapter()
+                self.assertFalse(gem.preflight_billing(paid_policy, agent_billing_mode="subscription_only", agent_spend_cap=5.0).eligible)
+                self.assertFalse(gem.preflight_billing(paid_policy, agent_billing_mode="paid_authorized", agent_spend_cap=0.0).eligible)
+                self.assertTrue(gem.preflight_billing(paid_policy, agent_billing_mode="paid_authorized", agent_spend_cap=2.0).eligible)
+
+    def test_claude_rate_limit_event_resets_at_and_streaming_redaction_and_large_stdin(self):
+        iso = _extract_reset_at_from_events([
+            {"type": "rate_limit_event", "rate_limit_info": {"status": "rejected", "resetsAt": 1796594400}},
+        ])
+        self.assertEqual(iso, datetime.fromtimestamp(1796594400, tz=timezone.utc).isoformat(timespec="seconds"))
+
+        large_prompt = "X" * 140_000
+        py_code = (
+            "import sys\n"
+            "data = sys.stdin.read()\n"
+            "hdr = '-----BEGIN ' + 'PRIVATE KEY-----'\n"
+            "ftr = '-----END ' + 'PRIVATE KEY-----'\n"
+            "sys.stdout.write(hdr + '\\nTOPSECRETKEYBODY999\\n' + ftr + '\\n')\n"
+            "sys.stdout.write('{\"client_secret\": \"supersecret1234\"}\\n')\n"
+            "sys.stdout.write(f'len={len(data)}\\n')\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            log_file = Path(tmp) / "attempt.log"
+            res = run_streaming_subprocess(
+                [sys.executable, "-c", py_code],
+                cwd=Path(tmp),
+                stdin_text=large_prompt,
+                timeout_seconds=15,
+                log_path=log_file,
+            )
+            self.assertEqual(res["exit_code"], 0)
+            self.assertIn("len=140000", res["stdout"])
+            log_text = log_file.read_text(encoding="utf-8")
+            self.assertNotIn("TOPSECRETKEYBODY999", log_text)
+            self.assertNotIn("supersecret1234", log_text)
+            self.assertIn("[REDACTED-PRIVATE-KEY-BODY]", log_text)
+            self.assertIn("[REDACTED]", log_text)
 
 
 class CheckpointAndReviewParsingTests(unittest.TestCase):
@@ -182,9 +261,47 @@ class CheckpointAndReviewParsingTests(unittest.TestCase):
         self.assertFalse(ok2)
         self.assertIn("list of strings", err2)
 
-    def test_ambiguous_review_returns_inconclusive(self):
+    def test_ambiguous_review_and_null_json_fields_fail_closed(self):
         dec, _ = parse_review_verdict("Everything looks interesting maybe?")
         self.assertEqual(dec, "inconclusive")
+        dec_null, note_null = parse_review_verdict(
+            '<<<ARO_REVIEW_JSON>>>\n{"decision": null, "note": null}\n<<<END_ARO_REVIEW_JSON>>>'
+        )
+        self.assertEqual(dec_null, "inconclusive")
+        self.assertIsInstance(note_null, str)
+
+    def test_supervisor_parser_fails_closed_and_guardrails(self):
+        out, _ = parse_supervisor_decision("No structured block", ("queue_rework", "escalate_human"))
+        self.assertEqual(out, "escalate_human")
+        out_null, rat_null = parse_supervisor_decision(
+            '<<<ARO_SUPERVISION_JSON>>>\n{"outcome": null, "rationale": null}\n<<<END_ARO_SUPERVISION_JSON>>>',
+            ("queue_rework", "escalate_human"),
+        )
+        self.assertEqual(out_null, "escalate_human")
+        self.assertIn("non-string", rat_null.lower())
+        out2, _ = parse_supervisor_decision(
+            '<<<ARO_SUPERVISION_JSON>>>\n{"outcome":"accept_delegated","rationale":"not allowed"}\n<<<END_ARO_SUPERVISION_JSON>>>',
+            ("queue_rework", "escalate_human"),
+        )
+        self.assertEqual(out2, "escalate_human")
+        out3, rat3 = parse_supervisor_decision(
+            '<<<ARO_SUPERVISION_JSON>>>\n{"outcome":"queue_rework","rationale":"Check boundary case"}\n<<<END_ARO_SUPERVISION_JSON>>>',
+            ("queue_rework", "escalate_human"),
+        )
+        self.assertEqual(out3, "queue_rework")
+        self.assertIn("boundary", rat3.lower())
+        self.assertTrue(is_human_only_escalation("conflict_detected"))
+        self.assertFalse(is_human_only_escalation("review_inconclusive_triage"))
+        prompt = build_supervision_prompt(
+            trigger="review_inconclusive_triage",
+            task={"id": "T1", "revision": 1, "objective": "Obj", "acceptance": "Acc"},
+            prompt_body="Do work",
+            handoff=None,
+            reviews=[],
+            machine_evidence={"files": []},
+            allowed_outcomes=("queue_rework", "escalate_human"),
+        )
+        self.assertIn("AI SUPERVISOR DECISION REQUEST", prompt)
 
 
 if __name__ == "__main__":

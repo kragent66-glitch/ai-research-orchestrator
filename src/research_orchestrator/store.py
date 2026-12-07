@@ -185,7 +185,15 @@ class Store:
             raise ResearchError("State path is not a regular file")
         for suffix in ("-journal", "-wal", "-shm"):
             sidecar = self.path.with_name(self.path.name + suffix)
-            if sidecar.is_symlink() or (sidecar.exists() and not sidecar.is_file()):
+            try:
+                st = os.lstat(sidecar)
+            except FileNotFoundError:
+                continue
+            except PermissionError:
+                if os.name == "nt":
+                    continue
+                raise ResearchError("Refusing unsafe SQLite sidecar")
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
                 raise ResearchError("Refusing unsafe SQLite sidecar")
 
     def init(self):

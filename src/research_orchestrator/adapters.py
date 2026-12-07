@@ -67,12 +67,14 @@ class AgentRunRequest:
     task_id: str
     prompt: str
     cwd: Path
-    role: str  # "implement" | "review"
+    role: str  # "implement" | "review" | "supervise"
     session_id: str | None = None
     model: str | None = None
     timeout_seconds: int = 1800
     log_path: Path | None = None
     policy: ExecutionPolicy = field(default_factory=ExecutionPolicy)
+    agent_billing_mode: str = "subscription_only"
+    agent_spend_cap: float = 0.0
 
 
 @dataclass
@@ -342,12 +344,56 @@ def classify_output(
     return ExecutionOutcome.UNKNOWN_FAILURE
 
 
+_PEM_BEGIN_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
+_PEM_END_RE = re.compile(r"-----END [A-Z0-9 ]*PRIVATE KEY-----")
+
+
+def _extract_reset_at_from_events(events: list[dict[str, Any]]) -> str | None:
+    """Extract unambiguous UTC ISO reset timestamp from structured provider JSON events."""
+    for ev in events:
+        if not isinstance(ev, dict):
+            continue
+        info = ev.get("rate_limit_info") if ev.get("type") == "rate_limit_event" or isinstance(ev.get("rate_limit_info"), dict) else None
+        if not isinstance(info, dict):
+            continue
+        resets_at = info.get("resetsAt")
+        if isinstance(resets_at, (int, float)) and resets_at > 0:
+            try:
+                return datetime.fromtimestamp(float(resets_at), tz=timezone.utc).isoformat(timespec="seconds")
+            except (OverflowError, OSError, ValueError):
+                pass
+    return None
+
+
+def _paid_mode_authorized(
+    policy: ExecutionPolicy,
+    agent_billing_mode: str,
+    agent_spend_cap: float,
+) -> tuple[bool, float, str]:
+    """Fail-closed gate verifying both policy and agent registry allow paid usage."""
+    if policy.subscription_only:
+        return False, 0.0, "Execution policy forbids non-subscription paid usage (subscription_only=True)"
+    if agent_billing_mode == "subscription_only":
+        return False, 0.0, "Agent registry billing_mode is 'subscription_only'; paid fallback requires explicit agent opt-in"
+    cap = float(agent_spend_cap) if agent_spend_cap is not None else 0.0
+    if policy.max_additional_spend_usd <= 0 or cap <= 0:
+        return False, 0.0, "Paid execution requires both policy.max_additional_spend_usd > 0 and agent spend_cap_usd > 0"
+    effective_cap = min(float(policy.max_additional_spend_usd), cap)
+    return True, effective_cap, f"Explicitly authorized paid fallback (effective_cap=${effective_cap:.2f})"
+
+
 def _kill_process_tree(proc: subprocess.Popen[str]) -> None:
     if proc.poll() is not None:
         return
     if os.name == "nt":
         try:
-            proc.terminate()
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
             proc.wait(timeout=3)
         except Exception:
             try:
@@ -437,16 +483,23 @@ def run_streaming_subprocess(
         kwargs["start_new_session"] = True
 
     proc = subprocess.Popen(cmd, **kwargs)
+    t_in: threading.Thread | None = None
     if stdin_text is not None and proc.stdin is not None:
-        try:
-            proc.stdin.write(stdin_text)
-        except BrokenPipeError:
-            pass
-        finally:
+        def _feed_stdin() -> None:
+            assert proc.stdin is not None
             try:
-                proc.stdin.close()
-            except OSError:
+                proc.stdin.write(stdin_text)
+                proc.stdin.flush()
+            except (BrokenPipeError, OSError, ValueError):
                 pass
+            finally:
+                try:
+                    proc.stdin.close()
+                except (OSError, ValueError):
+                    pass
+
+        t_in = threading.Thread(target=_feed_stdin, daemon=True)
+        t_in.start()
 
     q: "queue.Queue[tuple[str, str | None]]" = queue.Queue()
 
@@ -480,6 +533,7 @@ def run_streaming_subprocess(
     eof_count = 0
     timed_out = False
     cancelled = False
+    pem_active: dict[str, bool] = {"stdout": False, "stderr": False}
 
     try:
         while eof_count < 2:
@@ -500,7 +554,18 @@ def run_streaming_subprocess(
                 eof_count += 1
                 continue
             if log_file is not None:
-                log_file.write(f"[{kind}] {redact_sensitive(line)}")
+                if _PEM_BEGIN_RE.search(line) and not _PEM_END_RE.search(line):
+                    pem_active[kind] = True
+                    log_line = redact_sensitive(line)
+                elif pem_active.get(kind):
+                    if _PEM_END_RE.search(line):
+                        pem_active[kind] = False
+                        log_line = redact_sensitive(line)
+                    else:
+                        log_line = "[REDACTED-PRIVATE-KEY-BODY]\n"
+                else:
+                    log_line = redact_sensitive(line)
+                log_file.write(f"[{kind}] {log_line}")
                 log_file.flush()
             if kind == "stdout":
                 stdout_lines.append(line)
@@ -527,6 +592,8 @@ def run_streaming_subprocess(
             log_file.close()
 
     exit_code = proc.wait()
+    if t_in is not None:
+        t_in.join(timeout=2)
     t_out.join(timeout=2)
     t_err.join(timeout=2)
     duration = time.monotonic() - start
@@ -581,7 +648,13 @@ class AgentAdapter(ABC):
         """Inspect local binary and documentation/support readiness."""
 
     @abstractmethod
-    def preflight_billing(self, policy: ExecutionPolicy, *, agent_spend_cap: float = 0.0) -> BillingPreflightResult:
+    def preflight_billing(
+        self,
+        policy: ExecutionPolicy,
+        *,
+        agent_billing_mode: str = "subscription_only",
+        agent_spend_cap: float = 0.0,
+    ) -> BillingPreflightResult:
         """Verify auth and billing guarantees before starting an execution attempt."""
 
     @abstractmethod
@@ -623,7 +696,13 @@ class ClaudeCodeAdapter(AgentAdapter):
             ),
         )
 
-    def preflight_billing(self, policy: ExecutionPolicy, *, agent_spend_cap: float = 0.0) -> BillingPreflightResult:
+    def preflight_billing(
+        self,
+        policy: ExecutionPolicy,
+        *,
+        agent_billing_mode: str = "subscription_only",
+        agent_spend_cap: float = 0.0,
+    ) -> BillingPreflightResult:
         avail = self.check_availability()
         if not avail.installed or not avail.binary_path:
             return BillingPreflightResult(
@@ -675,12 +754,13 @@ class ClaudeCodeAdapter(AgentAdapter):
                     "Server-side claude.ai Usage Credits ('extra usage') setting cannot be verified locally; ensure it is disabled on your account if $0 overages are required.",
                 ),
             )
-        if not policy.subscription_only and min(policy.max_additional_spend_usd, agent_spend_cap if agent_spend_cap > 0 else policy.max_additional_spend_usd) > 0:
+        paid_ok, _eff_cap, paid_reason = _paid_mode_authorized(policy, agent_billing_mode, agent_spend_cap)
+        if paid_ok:
             return BillingPreflightResult(
                 eligible=True,
                 billing_mode="paid_authorized",
                 confidence="medium",
-                reason=f"Non-subscription billing authorized by explicit spend cap (authMethod={auth_method or 'unknown'})",
+                reason=f"Non-subscription billing authorized ({paid_reason}; authMethod={auth_method or 'unknown'})",
                 conflicting_env_vars=conflicts,
             )
         return BillingPreflightResult(
@@ -688,16 +768,15 @@ class ClaudeCodeAdapter(AgentAdapter):
             billing_mode="api_metered" if conflicts or auth_method != "claude.ai" else "unknown",
             confidence="high",
             requires_interactive_auth=(auth_method != "claude.ai"),
-            reason=f"Subscription-only policy rejected authMethod={auth_method!r}, apiProvider={api_provider!r}",
+            reason=f"{paid_reason}; rejected authMethod={auth_method!r}, apiProvider={api_provider!r}",
             conflicting_env_vars=conflicts,
         )
 
     def build_command(self, binary: str, request: AgentRunRequest) -> list[str]:
-        perm_mode = "plan" if request.role == "review" else "acceptEdits"
+        perm_mode = "plan" if request.role in ("review", "supervise") else "acceptEdits"
         cmd = [
             binary,
             "-p",
-            request.prompt,
             "--output-format",
             "stream-json",
             "--verbose",
@@ -706,7 +785,7 @@ class ClaudeCodeAdapter(AgentAdapter):
             "--permission-prompts",
             "none",
         ]
-        if request.role == "review":
+        if request.role in ("review", "supervise"):
             cmd.extend(["--disallowedTools", "Edit,Write,NotebookEdit"])
         if request.session_id:
             cmd.extend(["--resume", request.session_id])
@@ -721,7 +800,11 @@ class ClaudeCodeAdapter(AgentAdapter):
         cancel_event: threading.Event | None = None,
         on_event: Callable[[dict[str, Any]], None] | None = None,
     ) -> AgentRunResult:
-        preflight = self.preflight_billing(request.policy)
+        preflight = self.preflight_billing(
+            request.policy,
+            agent_billing_mode=request.agent_billing_mode,
+            agent_spend_cap=request.agent_spend_cap,
+        )
         if not preflight.eligible:
             outcome = ExecutionOutcome.AUTH_REQUIRED if preflight.requires_interactive_auth else ExecutionOutcome.SPEND_AUTH_REQUIRED
             return AgentRunResult(
@@ -731,9 +814,9 @@ class ClaudeCodeAdapter(AgentAdapter):
         binary = self._binary()
         assert binary is not None
         cmd = self.build_command(binary, request)
-        redacted_cmd = " ".join(shlex.quote(arg if i != 2 else "<PROMPT>") for i, arg in enumerate(cmd))
+        redacted_cmd = " ".join(shlex.quote(arg) for arg in cmd) + " <stdin:PROMPT>"
         raw = run_streaming_subprocess(
-            cmd, cwd=request.cwd, stdin_text=None, timeout_seconds=request.timeout_seconds,
+            cmd, cwd=request.cwd, stdin_text=request.prompt, timeout_seconds=request.timeout_seconds,
             log_path=request.log_path, cancel_event=cancel_event, on_event=on_event,
         )
         outcome = classify_output(
@@ -745,7 +828,11 @@ class ClaudeCodeAdapter(AgentAdapter):
             timed_out=raw["timed_out"],
         )
         combined_text = "\n".join((raw["final_output"], raw["stdout"], raw["stderr"]))
-        reset_at = parse_reset_time(combined_text) if outcome == ExecutionOutcome.USAGE_LIMIT else None
+        reset_at = (
+            (_extract_reset_at_from_events(raw["events"]) or parse_reset_time(combined_text))
+            if outcome == ExecutionOutcome.USAGE_LIMIT
+            else None
+        )
         err = "" if outcome == ExecutionOutcome.SUCCESS else redact_sensitive(raw["stderr"] or raw["final_output"] or f"exit={raw['exit_code']}")[:500]
         return AgentRunResult(
             outcome=outcome,
@@ -791,7 +878,13 @@ class CodexAdapter(AgentAdapter):
             ),
         )
 
-    def preflight_billing(self, policy: ExecutionPolicy, *, agent_spend_cap: float = 0.0) -> BillingPreflightResult:
+    def preflight_billing(
+        self,
+        policy: ExecutionPolicy,
+        *,
+        agent_billing_mode: str = "subscription_only",
+        agent_spend_cap: float = 0.0,
+    ) -> BillingPreflightResult:
         avail = self.check_availability()
         if not avail.installed or not avail.binary_path:
             return BillingPreflightResult(
@@ -823,12 +916,13 @@ class CodexAdapter(AgentAdapter):
                     "Server-side purchased Codex/ChatGPT extra credits cannot be inspected via `codex login status`; keep extra credits disabled if $0 overages are required.",
                 ),
             )
-        if not policy.subscription_only and min(policy.max_additional_spend_usd, agent_spend_cap if agent_spend_cap > 0 else policy.max_additional_spend_usd) > 0:
+        paid_ok, _eff_cap, paid_reason = _paid_mode_authorized(policy, agent_billing_mode, agent_spend_cap)
+        if paid_ok:
             return BillingPreflightResult(
                 eligible=True,
                 billing_mode="paid_authorized",
                 confidence="medium",
-                reason="API/non-subscription Codex mode enabled under explicit spend cap",
+                reason=f"API/non-subscription Codex mode enabled ({paid_reason})",
                 conflicting_env_vars=conflicts,
             )
         return BillingPreflightResult(
@@ -836,12 +930,12 @@ class CodexAdapter(AgentAdapter):
             billing_mode="api_metered" if "api" in status_text or conflicts else "unknown",
             confidence="high",
             requires_interactive_auth=("chatgpt" not in status_text),
-            reason=f"Subscription-only policy requires ChatGPT login; observed: {redact_sensitive(out or err)}",
+            reason=f"{paid_reason}; ChatGPT login required; observed: {redact_sensitive(out or err)}",
             conflicting_env_vars=conflicts,
         )
 
     def build_command(self, binary: str, request: AgentRunRequest) -> list[str]:
-        sandbox = "read-only" if request.role == "review" else "workspace-write"
+        sandbox = "read-only" if request.role in ("review", "supervise") else "workspace-write"
         if request.session_id:
             cmd = [
                 binary,
@@ -874,7 +968,11 @@ class CodexAdapter(AgentAdapter):
         cancel_event: threading.Event | None = None,
         on_event: Callable[[dict[str, Any]], None] | None = None,
     ) -> AgentRunResult:
-        preflight = self.preflight_billing(request.policy)
+        preflight = self.preflight_billing(
+            request.policy,
+            agent_billing_mode=request.agent_billing_mode,
+            agent_spend_cap=request.agent_spend_cap,
+        )
         if not preflight.eligible:
             outcome = ExecutionOutcome.AUTH_REQUIRED if preflight.requires_interactive_auth else ExecutionOutcome.SPEND_AUTH_REQUIRED
             return AgentRunResult(
@@ -924,7 +1022,14 @@ class AntigravityAdapter(AgentAdapter):
     enabled_by_default = False
 
     def _binary(self) -> str | None:
-        return _find_binary("agy")
+        return _find_binary(
+            "agy",
+            (
+                Path("/Applications/Antigravity.app/Contents/Resources/app/bin/agy"),
+                Path.home() / ".antigravity" / "bin" / "agy",
+                Path.home() / ".local" / "bin" / "agy",
+            ),
+        )
 
     def _inspect_credit_settings(self) -> tuple[bool | None, str]:
         paths = (
@@ -965,7 +1070,13 @@ class AntigravityAdapter(AgentAdapter):
             reason="Installed, but disabled by default pending explicit config/ToS opt-in" if rc == 0 else "Version probe failed",
         )
 
-    def preflight_billing(self, policy: ExecutionPolicy, *, agent_spend_cap: float = 0.0) -> BillingPreflightResult:
+    def preflight_billing(
+        self,
+        policy: ExecutionPolicy,
+        *,
+        agent_billing_mode: str = "subscription_only",
+        agent_spend_cap: float = 0.0,
+    ) -> BillingPreflightResult:
         avail = self.check_availability()
         if not avail.installed or not avail.binary_path:
             return BillingPreflightResult(
@@ -980,21 +1091,27 @@ class AntigravityAdapter(AgentAdapter):
                 conflicting_env_vars=conflicts,
             )
         credit_safe, credit_msg = self._inspect_credit_settings()
-        if credit_safe is False and policy.subscription_only:
+        if credit_safe is True and not conflicts:
             return BillingPreflightResult(
-                eligible=False, billing_mode="paid_authorized", confidence="high",
-                reason=credit_msg,
+                eligible=True, billing_mode="subscription",
+                confidence="medium", reason=credit_msg,
+                warnings=("Avoid tight polling or daemonized unattended loops on consumer Google AI plans.",),
             )
-        if credit_safe is None and policy.subscription_only:
+        paid_ok, _eff_cap, paid_reason = _paid_mode_authorized(policy, agent_billing_mode, agent_spend_cap)
+        if paid_ok:
             return BillingPreflightResult(
-                eligible=False, billing_mode="unknown", confidence="low",
-                reason=f"Billing confidence insufficient for subscription-only mode: {credit_msg}",
-                uncertainties=("Consumer Google AI accounts risk abuse detection if used in aggressive background daemons.",),
+                eligible=True, billing_mode="paid_authorized",
+                confidence="medium", reason=f"{credit_msg}; {paid_reason}",
+                conflicting_env_vars=conflicts,
+                warnings=("Avoid tight polling or daemonized unattended loops on consumer Google AI plans.",),
             )
         return BillingPreflightResult(
-            eligible=True, billing_mode="subscription" if policy.subscription_only else "paid_authorized",
-            confidence="medium", reason=credit_msg,
-            warnings=("Avoid tight polling or daemonized unattended loops on consumer Google AI plans.",),
+            eligible=False,
+            billing_mode="api_metered" if conflicts or credit_safe is False else "unknown",
+            confidence="low" if credit_safe is None else "high",
+            reason=f"Subscription billing not verified ({credit_msg}); {paid_reason}",
+            conflicting_env_vars=conflicts,
+            uncertainties=("Consumer Google AI accounts risk abuse detection if used in aggressive background daemons.",),
         )
 
     def execute(
@@ -1004,7 +1121,11 @@ class AntigravityAdapter(AgentAdapter):
         cancel_event: threading.Event | None = None,
         on_event: Callable[[dict[str, Any]], None] | None = None,
     ) -> AgentRunResult:
-        preflight = self.preflight_billing(request.policy)
+        preflight = self.preflight_billing(
+            request.policy,
+            agent_billing_mode=request.agent_billing_mode,
+            agent_spend_cap=request.agent_spend_cap,
+        )
         if not preflight.eligible:
             return AgentRunResult(
                 outcome=ExecutionOutcome.SPEND_AUTH_REQUIRED, exit_code=None,
@@ -1012,11 +1133,11 @@ class AntigravityAdapter(AgentAdapter):
             )
         binary = self._binary()
         assert binary is not None
-        cmd = [binary, "-p", request.prompt, "--output-format", "stream-json", "--sandbox"]
-        if request.role != "review":
+        cmd = [binary, "-p", "--output-format", "stream-json", "--sandbox"]
+        if request.role not in ("review", "supervise"):
             cmd.extend(["--mode", "accept-edit"])
         raw = run_streaming_subprocess(
-            cmd, cwd=request.cwd, stdin_text=None, timeout_seconds=request.timeout_seconds,
+            cmd, cwd=request.cwd, stdin_text=request.prompt, timeout_seconds=request.timeout_seconds,
             log_path=request.log_path, cancel_event=cancel_event, on_event=on_event,
         )
         outcome = classify_output(
@@ -1029,7 +1150,7 @@ class AntigravityAdapter(AgentAdapter):
             reset_at=parse_reset_time(raw["stdout"] + "\n" + raw["stderr"]) if outcome == ExecutionOutcome.USAGE_LIMIT else None,
             error_message="" if outcome == ExecutionOutcome.SUCCESS else redact_sensitive(raw["stderr"] or raw["stdout"])[:500],
             billing_mode=preflight.billing_mode, duration_seconds=raw["duration_seconds"],
-            events_count=len(raw["events"]), command_redacted="agy -p <PROMPT> --output-format stream-json",
+            events_count=len(raw["events"]), command_redacted=" ".join(shlex.quote(arg) for arg in cmd) + " <stdin:PROMPT>",
             log_path=str(request.log_path) if request.log_path else None,
         )
 
@@ -1042,7 +1163,14 @@ class GeminiCLIAdapter(AgentAdapter):
     enabled_by_default = False
 
     def _binary(self) -> str | None:
-        return _find_binary("gemini")
+        return _find_binary(
+            "gemini",
+            (
+                Path("/opt/homebrew/bin/gemini"),
+                Path("/usr/local/bin/gemini"),
+                Path.home() / ".local" / "bin" / "gemini",
+            ),
+        )
 
     def check_availability(self) -> AdapterAvailability:
         binary = self._binary()
@@ -1065,7 +1193,13 @@ class GeminiCLIAdapter(AgentAdapter):
             reason="Installed, but disabled by default because billing mode cannot be verified non-interactively" if rc == 0 else "Version probe failed",
         )
 
-    def preflight_billing(self, policy: ExecutionPolicy, *, agent_spend_cap: float = 0.0) -> BillingPreflightResult:
+    def preflight_billing(
+        self,
+        policy: ExecutionPolicy,
+        *,
+        agent_billing_mode: str = "subscription_only",
+        agent_spend_cap: float = 0.0,
+    ) -> BillingPreflightResult:
         avail = self.check_availability()
         if not avail.installed:
             return BillingPreflightResult(
@@ -1088,15 +1222,17 @@ class GeminiCLIAdapter(AgentAdapter):
                 reason="Gemini CLI does not expose a verified non-interactive subscription/OAuth billing preflight; refused under subscription-only policy",
                 uncertainties=("Consumer Google AI Pro plans may fall back to free-tier CLI quotas or paid Code Assist licenses.",),
             )
-        if min(policy.max_additional_spend_usd, agent_spend_cap if agent_spend_cap > 0 else policy.max_additional_spend_usd) > 0:
+        paid_ok, _eff_cap, paid_reason = _paid_mode_authorized(policy, agent_billing_mode, agent_spend_cap)
+        if paid_ok:
             return BillingPreflightResult(
                 eligible=True, billing_mode="paid_authorized", confidence="medium",
-                reason="Paid Gemini execution explicitly authorized under spend cap",
+                reason=f"Paid Gemini execution explicitly authorized ({paid_reason})",
                 conflicting_env_vars=conflicts,
             )
         return BillingPreflightResult(
-            eligible=False, billing_mode="unknown", confidence="low",
-            reason="Additional spend cap must be > 0 to use unverified Gemini billing mode",
+            eligible=False, billing_mode="api_metered" if conflicts else "unknown", confidence="low",
+            reason=paid_reason,
+            conflicting_env_vars=conflicts,
         )
 
     def execute(
@@ -1106,7 +1242,11 @@ class GeminiCLIAdapter(AgentAdapter):
         cancel_event: threading.Event | None = None,
         on_event: Callable[[dict[str, Any]], None] | None = None,
     ) -> AgentRunResult:
-        preflight = self.preflight_billing(request.policy)
+        preflight = self.preflight_billing(
+            request.policy,
+            agent_billing_mode=request.agent_billing_mode,
+            agent_spend_cap=request.agent_spend_cap,
+        )
         if not preflight.eligible:
             return AgentRunResult(
                 outcome=ExecutionOutcome.SPEND_AUTH_REQUIRED, exit_code=None,
@@ -1114,11 +1254,11 @@ class GeminiCLIAdapter(AgentAdapter):
             )
         binary = self._binary()
         assert binary is not None
-        cmd = [binary, "-p", request.prompt, "--output-format", "stream-json"]
+        cmd = [binary, "-p", "--output-format", "stream-json"]
         if request.model or self.model:
             cmd.extend(["-m", str(request.model or self.model)])
         raw = run_streaming_subprocess(
-            cmd, cwd=request.cwd, stdin_text=None, timeout_seconds=request.timeout_seconds,
+            cmd, cwd=request.cwd, stdin_text=request.prompt, timeout_seconds=request.timeout_seconds,
             log_path=request.log_path, cancel_event=cancel_event, on_event=on_event,
         )
         outcome = classify_output(
@@ -1131,7 +1271,7 @@ class GeminiCLIAdapter(AgentAdapter):
             reset_at=parse_reset_time(raw["stdout"] + "\n" + raw["stderr"]) if outcome == ExecutionOutcome.USAGE_LIMIT else None,
             error_message="" if outcome == ExecutionOutcome.SUCCESS else redact_sensitive(raw["stderr"] or raw["stdout"])[:500],
             billing_mode=preflight.billing_mode, duration_seconds=raw["duration_seconds"],
-            events_count=len(raw["events"]), command_redacted="gemini -p <PROMPT> --output-format stream-json",
+            events_count=len(raw["events"]), command_redacted=" ".join(shlex.quote(arg) for arg in cmd) + " <stdin:PROMPT>",
             log_path=str(request.log_path) if request.log_path else None,
         )
 
@@ -1163,9 +1303,23 @@ class SimulatedAdapter(AgentAdapter):
             reason="Deterministic test simulator",
         )
 
-    def preflight_billing(self, policy: ExecutionPolicy, *, agent_spend_cap: float = 0.0) -> BillingPreflightResult:
+    def preflight_billing(
+        self,
+        policy: ExecutionPolicy,
+        *,
+        agent_billing_mode: str = "subscription_only",
+        agent_spend_cap: float = 0.0,
+    ) -> BillingPreflightResult:
         if self._preflight_handler is not None:
-            return self._preflight_handler(policy)
+            res = self._preflight_handler(policy)
+            if res.eligible and res.billing_mode == "paid_authorized":
+                paid_ok, _eff_cap, paid_reason = _paid_mode_authorized(policy, agent_billing_mode, agent_spend_cap)
+                if not paid_ok:
+                    return BillingPreflightResult(
+                        eligible=False, billing_mode="api_metered", confidence=res.confidence,
+                        reason=paid_reason, conflicting_env_vars=res.conflicting_env_vars,
+                    )
+            return res
         return BillingPreflightResult(
             eligible=True, billing_mode="subscription", confidence="high",
             reason=f"Simulated subscription session for {self.name}",
@@ -1179,7 +1333,11 @@ class SimulatedAdapter(AgentAdapter):
         on_event: Callable[[dict[str, Any]], None] | None = None,
     ) -> AgentRunResult:
         self.calls.append(request)
-        preflight = self.preflight_billing(request.policy)
+        preflight = self.preflight_billing(
+            request.policy,
+            agent_billing_mode=request.agent_billing_mode,
+            agent_spend_cap=request.agent_spend_cap,
+        )
         if not preflight.eligible:
             outcome = ExecutionOutcome.AUTH_REQUIRED if preflight.requires_interactive_auth else ExecutionOutcome.SPEND_AUTH_REQUIRED
             return AgentRunResult(

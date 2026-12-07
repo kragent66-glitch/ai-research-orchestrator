@@ -14,7 +14,16 @@ import stat
 from typing import Any, Callable
 import uuid
 
-from .policy import DEFAULT_CAPABILITIES, DEFAULT_QUOTA_GROUPS, ExecutionPolicy, redact_sensitive
+from .policy import (
+    CAPABILITY_ADVANCED_MATH,
+    DEFAULT_CAPABILITIES,
+    DEFAULT_QUOTA_GROUPS,
+    ExecutionPolicy,
+    VALID_DECISION_POLICIES,
+    VALID_DELEGATED_ACCEPTANCE_MODES,
+    VALID_FALLBACK_POLICIES,
+    redact_sensitive,
+)
 from .store import ResearchError, Store, identity, now, task_id, timestamp
 
 
@@ -59,7 +68,34 @@ CREATE TABLE IF NOT EXISTS task_settings(
     max_review_cycles INTEGER NOT NULL DEFAULT 2,
     needs_human_decision INTEGER NOT NULL DEFAULT 0,
     human_decision_reason TEXT NOT NULL DEFAULT '',
+    required_capabilities_json TEXT NOT NULL DEFAULT '[]',
+    review_required_capabilities_json TEXT NOT NULL DEFAULT '[]',
+    supervision_required_capabilities_json TEXT NOT NULL DEFAULT '[]',
+    fallback_policy TEXT NOT NULL DEFAULT 'allow_any_capable',
+    delegated_acceptance_mode TEXT NOT NULL DEFAULT 'ai_reviewed_delegated',
+    delegated_accepted INTEGER NOT NULL DEFAULT 0,
+    delegated_accepted_by TEXT NOT NULL DEFAULT '',
+    delegated_accepted_at TEXT,
+    delegated_accepted_handoff_id INTEGER,
+    delegated_acceptance_note TEXT NOT NULL DEFAULT '',
+    autonomous_decision_policy TEXT NOT NULL DEFAULT 'supervisor_routine',
+    supervision_decisions_count INTEGER NOT NULL DEFAULT 0,
     updated TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS decisions(
+    id TEXT PRIMARY KEY,
+    task TEXT NOT NULL REFERENCES tasks(id),
+    run_id TEXT REFERENCES execution_runs(id),
+    prompt_revision INTEGER NOT NULL,
+    decision_type TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    actor_kind TEXT NOT NULL CHECK(actor_kind IN ('supervisor_ai', 'scheduler_policy', 'human')),
+    outcome TEXT NOT NULL,
+    rationale TEXT NOT NULL,
+    evidence_json TEXT NOT NULL DEFAULT '{}',
+    escalated_to_human INTEGER NOT NULL DEFAULT 0,
+    resolved INTEGER NOT NULL DEFAULT 1,
+    created TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS execution_runs(
     id TEXT PRIMARY KEY,
@@ -148,11 +184,35 @@ def parse_iso(value: str | None) -> datetime | None:
     return datetime.fromisoformat(ts) if ts else None
 
 
+_TASK_SETTINGS_MIGRATIONS: tuple[tuple[str, str], ...] = (
+    ("required_capabilities_json", "TEXT NOT NULL DEFAULT '[]'"),
+    ("review_required_capabilities_json", "TEXT NOT NULL DEFAULT '[]'"),
+    ("supervision_required_capabilities_json", "TEXT NOT NULL DEFAULT '[]'"),
+    ("fallback_policy", "TEXT NOT NULL DEFAULT 'allow_any_capable'"),
+    ("delegated_acceptance_mode", "TEXT NOT NULL DEFAULT 'ai_reviewed_delegated'"),
+    ("delegated_accepted", "INTEGER NOT NULL DEFAULT 0"),
+    ("delegated_accepted_by", "TEXT NOT NULL DEFAULT ''"),
+    ("delegated_accepted_at", "TEXT"),
+    ("delegated_accepted_handoff_id", "INTEGER"),
+    ("delegated_acceptance_note", "TEXT NOT NULL DEFAULT ''"),
+    ("autonomous_decision_policy", "TEXT NOT NULL DEFAULT 'supervisor_routine'"),
+    ("supervision_decisions_count", "INTEGER NOT NULL DEFAULT 0"),
+)
+
+
+def _ensure_table_columns(db: sqlite3.Connection, table: str, migrations: tuple[tuple[str, str], ...]) -> None:
+    existing = {row[1] for row in db.execute(f"PRAGMA table_info({table})").fetchall()}
+    for col, col_def in migrations:
+        if col not in existing:
+            db.execute(f"ALTER TABLE {table} ADD COLUMN {col} {col_def}")
+
+
 def ensure_runtime_schema(db: sqlite3.Connection) -> None:
     """Create additive autonomous execution tables inside an open transaction."""
     for stmt in RUNTIME_SCHEMA.split(";"):
         if stmt.strip():
             db.execute(stmt)
+    _ensure_table_columns(db, "task_settings", _TASK_SETTINGS_MIGRATIONS)
     if not db.execute("SELECT 1 FROM run_controls WHERE id=1").fetchone():
         db.execute(
             "INSERT INTO run_controls(id, state, requested_at, reason) VALUES(1, 'running', ?, '')",
@@ -363,6 +423,29 @@ def remove_dependency(store: Store, tid: str, depends_on: str) -> None:
         db.execute("DELETE FROM task_dependencies WHERE task=? AND depends_on=?", (tid, depends_on))
 
 
+def _normalize_task_settings(row_dict: dict[str, Any]) -> dict[str, Any]:
+    item = dict(row_dict)
+    item["preferred_agents"] = json.loads(item.pop("preferred_agents_json", "[]") or "[]")
+    item["required_capabilities"] = json.loads(item.pop("required_capabilities_json", "[]") or "[]")
+    item["review_required_capabilities"] = json.loads(item.pop("review_required_capabilities_json", "[]") or "[]")
+    item["supervision_required_capabilities"] = json.loads(item.pop("supervision_required_capabilities_json", "[]") or "[]")
+    item["review_required"] = bool(item.get("review_required", 1))
+    item["needs_human_decision"] = bool(item.get("needs_human_decision", 0))
+    item["delegated_accepted"] = bool(item.get("delegated_accepted", 0))
+    return item
+
+
+def _clean_cap_list(values: list[str] | None) -> list[str]:
+    if not values:
+        return []
+    seen: list[str] = []
+    for raw in values:
+        val = str(raw).strip().casefold()
+        if val and val not in seen:
+            seen.append(val)
+    return seen
+
+
 def configure_task(
     store: Store,
     tid: str,
@@ -370,6 +453,12 @@ def configure_task(
     priority: int | None = None,
     task_type: str | None = None,
     preferred_agents: list[str] | None = None,
+    required_capabilities: list[str] | None = None,
+    review_required_capabilities: list[str] | None = None,
+    supervision_required_capabilities: list[str] | None = None,
+    fallback_policy: str | None = None,
+    delegated_acceptance_mode: str | None = None,
+    autonomous_decision_policy: str | None = None,
     max_attempts: int | None = None,
     review_required: bool | None = None,
     max_review_cycles: int | None = None,
@@ -386,6 +475,18 @@ def configure_task(
             "priority": 50,
             "task_type": "general",
             "preferred_agents_json": "[]",
+            "required_capabilities_json": "[]",
+            "review_required_capabilities_json": "[]",
+            "supervision_required_capabilities_json": "[]",
+            "fallback_policy": "allow_any_capable",
+            "delegated_acceptance_mode": "ai_reviewed_delegated",
+            "delegated_accepted": 0,
+            "delegated_accepted_by": "",
+            "delegated_accepted_at": None,
+            "delegated_accepted_handoff_id": None,
+            "delegated_acceptance_note": "",
+            "autonomous_decision_policy": "supervisor_routine",
+            "supervision_decisions_count": 0,
             "max_attempts": 3,
             "review_required": 1,
             "review_cycles": 0,
@@ -396,6 +497,29 @@ def configure_task(
         p = int(cur["priority"] if priority is None else priority)
         tt = str(cur["task_type"] if task_type is None else task_type).strip() or "general"
         pa = json.dumps([identity(a) for a in preferred_agents]) if preferred_agents is not None else cur["preferred_agents_json"]
+        req_caps = _clean_cap_list(required_capabilities) if required_capabilities is not None else json.loads(cur["required_capabilities_json"])
+        if tt.casefold() == CAPABILITY_ADVANCED_MATH and CAPABILITY_ADVANCED_MATH not in req_caps:
+            req_caps.append(CAPABILITY_ADVANCED_MATH)
+        rev_caps = _clean_cap_list(review_required_capabilities) if review_required_capabilities is not None else json.loads(cur["review_required_capabilities_json"])
+        sup_caps = _clean_cap_list(supervision_required_capabilities) if supervision_required_capabilities is not None else json.loads(cur["supervision_required_capabilities_json"])
+
+        if fallback_policy is not None:
+            fp = fallback_policy.strip()
+        elif row is None and (tt.casefold() == CAPABILITY_ADVANCED_MATH or CAPABILITY_ADVANCED_MATH in req_caps):
+            fp = "wait_for_capable"
+        else:
+            fp = cur["fallback_policy"]
+        if fp not in VALID_FALLBACK_POLICIES:
+            raise ResearchError(f"Unsupported fallback_policy: {fp}")
+
+        dam = cur["delegated_acceptance_mode"] if delegated_acceptance_mode is None else delegated_acceptance_mode.strip()
+        if dam not in VALID_DELEGATED_ACCEPTANCE_MODES:
+            raise ResearchError(f"Unsupported delegated_acceptance_mode: {dam}")
+
+        adp = cur["autonomous_decision_policy"] if autonomous_decision_policy is None else autonomous_decision_policy.strip()
+        if adp not in VALID_DECISION_POLICIES:
+            raise ResearchError(f"Unsupported autonomous_decision_policy: {adp}")
+
         ma = int(cur["max_attempts"] if max_attempts is None else max_attempts)
         if ma < 1:
             raise ResearchError("max_attempts must be at least 1")
@@ -408,21 +532,161 @@ def configure_task(
         db.execute(
             """INSERT INTO task_settings(
                 task, priority, task_type, preferred_agents_json, max_attempts, review_required,
-                review_cycles, max_review_cycles, needs_human_decision, human_decision_reason, updated
-            ) VALUES(?,?,?,?,?,?,?,?,?,?,?)
+                review_cycles, max_review_cycles, needs_human_decision, human_decision_reason,
+                required_capabilities_json, review_required_capabilities_json, supervision_required_capabilities_json,
+                fallback_policy, delegated_acceptance_mode, delegated_accepted, delegated_accepted_by,
+                delegated_accepted_at, delegated_accepted_handoff_id, delegated_acceptance_note,
+                autonomous_decision_policy, supervision_decisions_count, updated
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             ON CONFLICT(task) DO UPDATE SET
                 priority=excluded.priority, task_type=excluded.task_type,
                 preferred_agents_json=excluded.preferred_agents_json, max_attempts=excluded.max_attempts,
                 review_required=excluded.review_required, max_review_cycles=excluded.max_review_cycles,
                 needs_human_decision=excluded.needs_human_decision,
-                human_decision_reason=excluded.human_decision_reason, updated=excluded.updated""",
-            (tid, p, tt, pa, ma, rr, cur["review_cycles"], mrc, nhd, hdr, ts),
+                human_decision_reason=excluded.human_decision_reason,
+                required_capabilities_json=excluded.required_capabilities_json,
+                review_required_capabilities_json=excluded.review_required_capabilities_json,
+                supervision_required_capabilities_json=excluded.supervision_required_capabilities_json,
+                fallback_policy=excluded.fallback_policy,
+                delegated_acceptance_mode=excluded.delegated_acceptance_mode,
+                autonomous_decision_policy=excluded.autonomous_decision_policy,
+                updated=excluded.updated""",
+            (
+                tid, p, tt, pa, ma, rr, cur["review_cycles"], mrc, nhd, hdr,
+                json.dumps(req_caps), json.dumps(rev_caps), json.dumps(sup_caps),
+                fp, dam, cur["delegated_accepted"], cur["delegated_accepted_by"],
+                cur["delegated_accepted_at"], cur["delegated_accepted_handoff_id"],
+                cur["delegated_acceptance_note"], adp, cur["supervision_decisions_count"], ts,
+            ),
         )
         saved = dict(db.execute("SELECT * FROM task_settings WHERE task=?", (tid,)).fetchone())
-    saved["preferred_agents"] = json.loads(saved.pop("preferred_agents_json"))
-    saved["review_required"] = bool(saved["review_required"])
-    saved["needs_human_decision"] = bool(saved["needs_human_decision"])
-    return saved
+    return _normalize_task_settings(saved)
+
+
+def record_delegated_acceptance(
+    store: Store,
+    tid: str,
+    *,
+    actor: str,
+    handoff_id: int,
+    note: str,
+    now_dt: datetime | None = None,
+) -> dict[str, Any]:
+    """Record autonomous delegated acceptance without marking the task human-approved."""
+    tid = task_id(tid)
+    ts = iso_utc(now_dt or utc_now_dt())
+    with store.transaction() as db:
+        ensure_runtime_schema(db)
+        t = Store.get(db, tid)
+        if t["status"] != "review" or t["handoff_id"] != handoff_id:
+            raise ResearchError("Delegated acceptance must target the active review handoff")
+        db.execute(
+            """INSERT INTO task_settings(
+                task, delegated_accepted, delegated_accepted_by, delegated_accepted_at,
+                delegated_accepted_handoff_id, delegated_acceptance_note, updated
+            ) VALUES(?, 1, ?, ?, ?, ?, ?)
+            ON CONFLICT(task) DO UPDATE SET
+                delegated_accepted=1,
+                delegated_accepted_by=excluded.delegated_accepted_by,
+                delegated_accepted_at=excluded.delegated_accepted_at,
+                delegated_accepted_handoff_id=excluded.delegated_accepted_handoff_id,
+                delegated_acceptance_note=excluded.delegated_acceptance_note,
+                updated=excluded.updated""",
+            (tid, actor, ts, handoff_id, redact_sensitive(note)[:500], ts),
+        )
+        Store.event(db, tid, "delegated_accepted", {"actor": actor, "handoff_id": handoff_id})
+        row = dict(db.execute("SELECT * FROM task_settings WHERE task=?", (tid,)).fetchone())
+    return _normalize_task_settings(row)
+
+
+def clear_delegated_acceptance(store: Store, tid: str) -> None:
+    tid = task_id(tid)
+    ts = now()
+    with store.transaction() as db:
+        ensure_runtime_schema(db)
+        db.execute(
+            """UPDATE task_settings SET
+                delegated_accepted=0, delegated_accepted_by='', delegated_accepted_at=NULL,
+                delegated_accepted_handoff_id=NULL, delegated_acceptance_note='', updated=?
+               WHERE task=?""",
+            (ts, tid),
+        )
+
+
+def increment_supervision_count(store: Store, tid: str) -> int:
+    tid = task_id(tid)
+    ts = now()
+    with store.transaction() as db:
+        ensure_runtime_schema(db)
+        row = db.execute("SELECT supervision_decisions_count FROM task_settings WHERE task=?", (tid,)).fetchone()
+        new_val = (int(row["supervision_decisions_count"]) if row else 0) + 1
+        db.execute(
+            """INSERT INTO task_settings(task, supervision_decisions_count, updated) VALUES(?,?,?)
+               ON CONFLICT(task) DO UPDATE SET supervision_decisions_count=?, updated=?""",
+            (tid, new_val, ts, new_val, ts),
+        )
+    return new_val
+
+
+def record_decision(
+    store: Store,
+    *,
+    tid: str,
+    run_id: str | None = None,
+    prompt_revision: int,
+    decision_type: str,
+    actor: str,
+    actor_kind: str,
+    outcome: str,
+    rationale: str,
+    evidence: dict[str, Any] | None = None,
+    escalated_to_human: bool = False,
+    resolved: bool = True,
+    now_dt: datetime | None = None,
+) -> dict[str, Any]:
+    tid = task_id(tid)
+    if actor_kind not in ("supervisor_ai", "scheduler_policy", "human"):
+        raise ResearchError(f"Invalid actor_kind: {actor_kind}")
+    did = uuid.uuid4().hex[:12]
+    ts = iso_utc(now_dt or utc_now_dt())
+    with store.transaction() as db:
+        ensure_runtime_schema(db)
+        Store.get(db, tid)
+        db.execute(
+            """INSERT INTO decisions(
+                id, task, run_id, prompt_revision, decision_type, actor, actor_kind,
+                outcome, rationale, evidence_json, escalated_to_human, resolved, created
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                did, tid, run_id, int(prompt_revision), decision_type, actor, actor_kind,
+                outcome, redact_sensitive(rationale)[:500],
+                json.dumps(evidence or {}, ensure_ascii=False),
+                1 if escalated_to_human else 0, 1 if resolved else 0, ts,
+            ),
+        )
+        Store.event(db, tid, "decision_recorded", {"id": did, "decision_type": decision_type, "outcome": outcome, "actor": actor})
+        row = dict(db.execute("SELECT * FROM decisions WHERE id=?", (did,)).fetchone())
+    row["evidence"] = json.loads(row.pop("evidence_json"))
+    row["escalated_to_human"] = bool(row["escalated_to_human"])
+    row["resolved"] = bool(row["resolved"])
+    return row
+
+
+def list_decisions(store: Store, *, tid: str | None = None) -> list[dict[str, Any]]:
+    with store.transaction() as db:
+        ensure_runtime_schema(db)
+        if tid is not None:
+            rows = db.execute("SELECT * FROM decisions WHERE task=? ORDER BY rowid", (task_id(tid),)).fetchall()
+        else:
+            rows = db.execute("SELECT * FROM decisions ORDER BY rowid").fetchall()
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        item = dict(r)
+        item["evidence"] = json.loads(item.pop("evidence_json"))
+        item["escalated_to_human"] = bool(item["escalated_to_human"])
+        item["resolved"] = bool(item["resolved"])
+        out.append(item)
+    return out
 
 
 def increment_review_cycle(store: Store, tid: str) -> int:
@@ -454,14 +718,7 @@ def get_task_settings_map(store: Store) -> dict[str, dict[str, Any]]:
     with store.transaction() as db:
         ensure_runtime_schema(db)
         rows = db.execute("SELECT * FROM task_settings").fetchall()
-    out: dict[str, dict[str, Any]] = {}
-    for r in rows:
-        item = dict(r)
-        item["preferred_agents"] = json.loads(item.pop("preferred_agents_json"))
-        item["review_required"] = bool(item["review_required"])
-        item["needs_human_decision"] = bool(item["needs_human_decision"])
-        out[item["task"]] = item
-    return out
+    return {r["task"]: _normalize_task_settings(dict(r)) for r in rows}
 
 
 def mark_quota_unavailable(
@@ -506,10 +763,21 @@ def mark_quota_unavailable(
     return saved
 
 
-def mark_quota_available(store: Store, quota_group: str, *, now_dt: datetime | None = None) -> None:
+def mark_quota_available(
+    store: Store,
+    quota_group: str,
+    *,
+    now_dt: datetime | None = None,
+    not_updated_after: str | None = None,
+) -> None:
     ts = iso_utc(now_dt or utc_now_dt())
     with store.transaction() as db:
         ensure_runtime_schema(db)
+        if not_updated_after is not None:
+            existing = db.execute("SELECT updated, status FROM provider_capacity WHERE quota_group=?", (quota_group,)).fetchone()
+            if existing is not None and existing["status"] != "available" and existing["updated"] > timestamp(not_updated_after):
+                # Do not erase a newer cooldown recorded after this attempt began.
+                return
         db.execute(
             """INSERT INTO provider_capacity(
                 quota_group, status, reason, unavailable_until, consecutive_failures,

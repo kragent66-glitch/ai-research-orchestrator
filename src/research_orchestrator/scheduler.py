@@ -31,16 +31,24 @@ from .isolation import (
     commit_worktree_for_review,
     detect_branch_conflicts,
     hash_workspace_files,
+    head_commit,
     inspect_workspace,
     integrate_task_branch,
+    is_git_repo,
     prepare_task_workspace,
     preserve_uncommitted_snapshot,
     workspace_lock,
 )
-from .policy import ExecutionPolicy, redact_sensitive
+from .policy import (
+    CAPABILITY_ADVANCED_MATH,
+    CAPABILITY_SUPERVISION,
+    ExecutionPolicy,
+    redact_sensitive,
+)
 from .reporting import overnight_report
 from .runtime_state import (
     acquire_lease,
+    clear_delegated_acceptance,
     configure_task,
     count_task_attempts,
     create_execution_run,
@@ -51,13 +59,17 @@ from .runtime_state import (
     get_task_dependencies,
     get_task_settings_map,
     increment_review_cycle,
+    increment_supervision_count,
     iso_utc,
     list_agent_configs,
+    list_decisions,
     mark_quota_available,
     mark_quota_unavailable,
     parse_iso,
     record_attempt_finish,
     record_attempt_start,
+    record_decision,
+    record_delegated_acceptance,
     recover_stale_state,
     release_lease,
     renew_lease,
@@ -67,6 +79,11 @@ from .runtime_state import (
     set_run_control,
 )
 from .store import ResearchError, Store, identity, now
+from .supervision import (
+    build_supervision_prompt,
+    is_human_only_escalation,
+    parse_supervisor_decision,
+)
 
 
 def _inspect_proof_ledgers(directory: Path) -> str | None:
@@ -82,8 +99,12 @@ def _inspect_proof_ledgers(directory: Path) -> str | None:
         seen.add(resolved)
         try:
             res = proof_audit(path, proof_load(path))
-            counts = res.get("counts", {})
-            summaries.append(f"{path.name}: {json.dumps(counts, sort_keys=True)}")
+            claims = res.get("claims", [])
+            counts: dict[str, int] = {}
+            for cl in claims:
+                st = str(cl.get("status", "unknown"))
+                counts[st] = counts.get(st, 0) + 1
+            summaries.append(f"{path.name}: all_current_pass={bool(res.get('all_current_pass'))} counts={json.dumps(counts, sort_keys=True)}")
         except (LedgerError, OSError, json.JSONDecodeError) as exc:
             summaries.append(f"{path.name}: audit error ({redact_sensitive(str(exc))})")
     return "\n".join(summaries) if summaries else None
@@ -153,6 +174,7 @@ class AutonomousScheduler:
             adapter = self._adapter_for(cfg)
             preflight = adapter.preflight_billing(
                 self.policy,
+                agent_billing_mode=str(cfg.get("billing_mode", "subscription_only")),
                 agent_spend_cap=float(cfg.get("max_additional_spend", 0.0)),
             )
             if not preflight.eligible:
@@ -167,6 +189,78 @@ class AutonomousScheduler:
 
         return eligible, blocked
 
+    def _can_isolate_worktrees(self) -> bool:
+        return (
+            self.policy.workspace_isolation == "worktree"
+            and is_git_repo(self.store.root)
+            and head_commit(self.store.root) is not None
+        )
+
+    def _effective_timeout_seconds(self, deadline_dt: datetime | None) -> int:
+        base = int(self.policy.attempt_timeout_seconds)
+        if deadline_dt is None:
+            return base
+        remaining = int((deadline_dt - self.clock()).total_seconds())
+        return max(1, min(base, remaining))
+
+    def _default_task_settings(self) -> dict[str, Any]:
+        return {
+            "priority": 50,
+            "task_type": "general",
+            "preferred_agents": [],
+            "required_capabilities": [],
+            "review_required_capabilities": [],
+            "supervision_required_capabilities": [],
+            "fallback_policy": "allow_any_capable",
+            "delegated_acceptance_mode": "ai_reviewed_delegated",
+            "delegated_accepted": False,
+            "delegated_accepted_handoff_id": None,
+            "autonomous_decision_policy": "supervisor_routine",
+            "supervision_decisions_count": 0,
+            "max_attempts": self.policy.max_attempts_per_task,
+            "review_required": self.policy.require_independent_review,
+            "review_cycles": 0,
+            "max_review_cycles": self.policy.max_review_cycles,
+            "needs_human_decision": False,
+            "human_decision_reason": "",
+        }
+
+    def _required_capabilities_for(self, role: str, task_cfg: Mapping[str, Any]) -> list[str]:
+        if role == "implement":
+            caps = [str(c).strip().casefold() for c in task_cfg.get("required_capabilities", []) if str(c).strip()]
+            tt = str(task_cfg.get("task_type", "")).strip().casefold()
+            if tt == CAPABILITY_ADVANCED_MATH and CAPABILITY_ADVANCED_MATH not in caps:
+                caps.append(CAPABILITY_ADVANCED_MATH)
+            return caps
+        if role == "review":
+            return [str(c).strip().casefold() for c in task_cfg.get("review_required_capabilities", []) if str(c).strip()]
+        if role == "supervise":
+            caps = [str(c).strip().casefold() for c in task_cfg.get("supervision_required_capabilities", []) if str(c).strip()]
+            return caps or [CAPABILITY_SUPERVISION]
+        return []
+
+    def _agent_meets_role_requirements(
+        self,
+        role: str,
+        agent_cfg: Mapping[str, Any],
+        task_cfg: Mapping[str, Any],
+        *,
+        excluded_identities: set[str] | frozenset[str] = frozenset(),
+    ) -> bool:
+        name = identity(str(agent_cfg["name"]))
+        if name in excluded_identities:
+            return False
+        agent_caps = {str(c).strip().casefold() for c in agent_cfg.get("capabilities", [])}
+        req_caps = self._required_capabilities_for(role, task_cfg)
+        if not all(cap in agent_caps for cap in req_caps):
+            return False
+        if role == "implement":
+            fallback = str(task_cfg.get("fallback_policy", "allow_any_capable"))
+            preferred = [identity(a) for a in task_cfg.get("preferred_agents", [])]
+            if fallback == "preferred_only" and name not in preferred:
+                return False
+        return True
+
     def _is_dependency_satisfied(
         self,
         dep_task: dict[str, Any],
@@ -174,13 +268,24 @@ class AutonomousScheduler:
     ) -> bool:
         if dep_settings.get("needs_human_decision"):
             return False
+        mode = str(dep_settings.get("delegated_acceptance_mode", "ai_reviewed_delegated"))
         if dep_task["status"] == "approved":
             return True
+        if mode == "human_approved_only":
+            return False
         if dep_task["status"] == "review":
-            if not dep_settings.get("review_required", True) or not self.policy.require_independent_review:
+            if mode == "unreviewed_allowed" and (not dep_settings.get("review_required", True) or not self.policy.require_independent_review):
                 return True
             decs = dep_task.get("review_decisions") or []
-            return bool(decs) and all(d == "pass" for d in decs)
+            passed_review = bool(decs) and all(d == "pass" for d in decs)
+            if not passed_review and dep_settings.get("review_required", True) and self.policy.require_independent_review:
+                return False
+            if mode == "ai_reviewed_delegated":
+                return (
+                    bool(dep_settings.get("delegated_accepted"))
+                    and dep_settings.get("delegated_accepted_handoff_id") == dep_task.get("handoff_id")
+                )
+            return mode == "unreviewed_allowed"
         return False
 
     def _collect_work_queue(self, now_dt: datetime) -> dict[str, Any]:
@@ -191,25 +296,13 @@ class AutonomousScheduler:
 
         ready_impl: list[tuple[int, str, dict[str, Any], dict[str, Any]]] = []
         ready_review: list[tuple[int, str, dict[str, Any], dict[str, Any]]] = []
+        ready_supervise: list[tuple[int, str, dict[str, Any], dict[str, Any], str]] = []
         blocked_tasks: list[dict[str, Any]] = []
 
         for t in tasks:
             tid = t["id"]
             st = t["status"]
-            cfg = settings_map.get(
-                tid,
-                {
-                    "priority": 50,
-                    "task_type": "general",
-                    "preferred_agents": [],
-                    "max_attempts": self.policy.max_attempts_per_task,
-                    "review_required": self.policy.require_independent_review,
-                    "review_cycles": 0,
-                    "max_review_cycles": self.policy.max_review_cycles,
-                    "needs_human_decision": False,
-                    "human_decision_reason": "",
-                },
-            )
+            cfg = settings_map.get(tid, self._default_task_settings())
             if st == "approved":
                 continue
             if st == "draft" or t["revision"] < 1:
@@ -224,7 +317,7 @@ class AutonomousScheduler:
                     d for d in deps.get(tid, [])
                     if d not in task_map or not self._is_dependency_satisfied(
                         task_map[d],
-                        settings_map.get(d, {"review_required": self.policy.require_independent_review, "needs_human_decision": False}),
+                        settings_map.get(d, self._default_task_settings()),
                     )
                 ]
                 if unmet:
@@ -235,20 +328,53 @@ class AutonomousScheduler:
                 if used_attempts >= max_att:
                     blocked_tasks.append({"task": tid, "status": st, "reason": "attempt_budget_exhausted"})
                     continue
+                if str(cfg.get("fallback_policy", "allow_any_capable")) == "fail_fast" and used_attempts > 0:
+                    blocked_tasks.append({"task": tid, "status": st, "reason": "fail_fast_stopped"})
+                    continue
                 ready_impl.append((int(cfg["priority"]), tid, t, cfg))
 
             elif st == "review":
                 review_req = bool(cfg.get("review_required", True)) and self.policy.require_independent_review
-                if not review_req:
-                    continue
-                if not t.get("review_decisions"):
-                    ready_review.append((int(cfg["priority"]) + 10, tid, t, cfg))
+                decs = t.get("review_decisions") or []
+                sup_count = int(cfg.get("supervision_decisions_count", 0))
+                sup_policy = str(cfg.get("autonomous_decision_policy", "supervisor_routine"))
+                used_rev = count_task_attempts(self.store, tid, t["revision"], role="review")
+                used_sup = count_task_attempts(self.store, tid, t["revision"], role="supervise")
+                if review_req and not decs:
+                    if used_rev >= self.policy.max_attempts_per_task:
+                        blocked_tasks.append({"task": tid, "status": st, "reason": "review_attempt_budget_exhausted"})
+                    else:
+                        ready_review.append((int(cfg["priority"]) + 10, tid, t, cfg))
+                elif (
+                    "inconclusive" in decs
+                    and sup_policy == "supervisor_routine"
+                    and sup_count < self.policy.max_supervision_decisions_per_task
+                ):
+                    if used_sup >= self.policy.max_attempts_per_task:
+                        blocked_tasks.append({"task": tid, "status": st, "reason": "supervision_attempt_budget_exhausted"})
+                    else:
+                        ready_supervise.append((int(cfg["priority"]) + 15, tid, t, cfg, "review_inconclusive_triage"))
+                elif (
+                    decs
+                    and all(d == "pass" for d in decs)
+                    and str(cfg.get("delegated_acceptance_mode", "ai_reviewed_delegated")) == "ai_reviewed_delegated"
+                    and not (cfg.get("delegated_accepted") and cfg.get("delegated_accepted_handoff_id") == t.get("handoff_id"))
+                    and cfg.get("supervision_required_capabilities")
+                    and sup_policy == "supervisor_routine"
+                    and sup_count < self.policy.max_supervision_decisions_per_task
+                ):
+                    if used_sup >= self.policy.max_attempts_per_task:
+                        blocked_tasks.append({"task": tid, "status": st, "reason": "supervision_attempt_budget_exhausted"})
+                    else:
+                        ready_supervise.append((int(cfg["priority"]) + 15, tid, t, cfg, "delegated_acceptance"))
 
         ready_impl.sort(key=lambda item: (-item[0], item[1]))
         ready_review.sort(key=lambda item: (-item[0], item[1]))
+        ready_supervise.sort(key=lambda item: (-item[0], item[1]))
         return {
             "ready_implement": ready_impl,
             "ready_review": ready_review,
+            "ready_supervise": ready_supervise,
             "blocked": blocked_tasks,
             "total_open": len([t for t in tasks if t["status"] != "approved"]),
         }
@@ -259,7 +385,8 @@ class AutonomousScheduler:
         eligible_agents: list[dict[str, Any]],
         last_failed_agent: str | None = None,
     ) -> dict[str, Any] | None:
-        if not eligible_agents:
+        capable = [ag for ag in eligible_agents if self._agent_meets_role_requirements("implement", ag, task_cfg)]
+        if not capable:
             return None
         preferred = [identity(a) for a in task_cfg.get("preferred_agents", [])]
         task_type = str(task_cfg.get("task_type", "general")).casefold()
@@ -273,9 +400,41 @@ class AutonomousScheduler:
             pref_order = -preferred.index(name) if name in preferred else 0
             return (not_last_failed, in_task_pref, in_agent_pref, in_caps, pref_order, name)
 
-        # Sort descending by preference tuple (except name ascending tiebreak handled cleanly).
-        ranked = sorted(eligible_agents, key=lambda ag: (-score(ag)[0], -score(ag)[1], -score(ag)[2], -score(ag)[3], -score(ag)[4], ag["name"]))
+        ranked = sorted(capable, key=lambda ag: (-score(ag)[0], -score(ag)[1], -score(ag)[2], -score(ag)[3], -score(ag)[4], ag["name"]))
         return ranked[0]
+
+    def _select_agent_for_supervise(
+        self,
+        tid: str,
+        prompt_revision: int,
+        task_cfg: dict[str, Any],
+        eligible_agents: list[dict[str, Any]],
+    ) -> dict[str, Any] | None:
+        with self.store.transaction() as db:
+            impl_agents = {
+                identity(r[0])
+                for r in db.execute(
+                    "SELECT agent FROM handoffs WHERE task=? AND revision=?", (tid, prompt_revision)
+                ).fetchall()
+            }
+            rev_agents = {
+                identity(r[0])
+                for r in db.execute(
+                    "SELECT reviewer FROM reviews WHERE task=? AND revision=?", (tid, prompt_revision)
+                ).fetchall()
+            }
+        capable = [ag for ag in eligible_agents if self._agent_meets_role_requirements("supervise", ag, task_cfg)]
+        if not capable:
+            return None
+        capable.sort(
+            key=lambda ag: (
+                0 if identity(ag["name"]) not in (impl_agents | rev_agents) else 1,
+                0 if "supervision" in [p.casefold() for p in ag.get("task_preferences", [])] else 1,
+                0 if CAPABILITY_SUPERVISION in [c.casefold() for c in ag.get("capabilities", [])] else 1,
+                ag["name"],
+            )
+        )
+        return capable[0]
 
     def _cooldown_wait_candidates(
         self,
@@ -283,7 +442,7 @@ class AutonomousScheduler:
         blocked_agents: Mapping[str, Mapping[str, Any]],
         cur_dt: datetime,
     ) -> list[datetime]:
-        """Return cooldown wake timestamps ONLY for agents that could legally serve pending work."""
+        """Return cooldown wake times ONLY for agents meeting capability + independence rules."""
         cooled = {
             identity(name): parse_iso(str(info.get("unavailable_until")))
             for name, info in blocked_agents.items()
@@ -293,12 +452,17 @@ class AutonomousScheduler:
         if not cooled:
             return []
 
-        if queue["ready_implement"]:
-            return list(cooled.values())
-
+        cfg_map = {identity(c["name"]): c for c in list_agent_configs(self.store)}
         wake_times: list[datetime] = []
+
+        for _prio, _tid, _t, tcfg in queue["ready_implement"]:
+            for name, dt in cooled.items():
+                ag_cfg = cfg_map.get(name)
+                if ag_cfg and self._agent_meets_role_requirements("implement", ag_cfg, tcfg):
+                    wake_times.append(dt)
+
         with self.store.transaction() as db:
-            for _prio, tid, t, _cfg in queue["ready_review"]:
+            for _prio, tid, t, tcfg in queue["ready_review"]:
                 impl_agents = {
                     identity(r[0])
                     for r in db.execute(
@@ -306,8 +470,16 @@ class AutonomousScheduler:
                     ).fetchall()
                 }
                 for name, dt in cooled.items():
-                    if name not in impl_agents:
+                    ag_cfg = cfg_map.get(name)
+                    if ag_cfg and self._agent_meets_role_requirements("review", ag_cfg, tcfg, excluded_identities=impl_agents):
                         wake_times.append(dt)
+
+        for _prio, _tid, _t, tcfg, _trig in queue.get("ready_supervise", ()):
+            for name, dt in cooled.items():
+                ag_cfg = cfg_map.get(name)
+                if ag_cfg and self._agent_meets_role_requirements("supervise", ag_cfg, tcfg):
+                    wake_times.append(dt)
+
         return wake_times
 
     def _wait_for_capacity(
@@ -357,9 +529,11 @@ class AutonomousScheduler:
         tid: str,
         prompt_revision: int,
         eligible_agents: list[dict[str, Any]],
+        task_cfg: Mapping[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         if not eligible_agents:
             return None
+        tcfg = task_cfg or self._default_task_settings()
         with self.store.transaction() as db:
             impl_agents = {
                 identity(r[0])
@@ -374,11 +548,13 @@ class AutonomousScheduler:
                     (tid, prompt_revision),
                 ).fetchall()
             }
-        # Strictly exclude any implementing agent identity for this revision (matches Store.review()).
-        candidates = [ag for ag in eligible_agents if identity(ag["name"]) not in impl_agents]
+        # Strictly exclude implementing agents AND enforce review capability requirements.
+        candidates = [
+            ag for ag in eligible_agents
+            if self._agent_meets_role_requirements("review", ag, tcfg, excluded_identities=impl_agents)
+        ]
         if not candidates:
             return None
-        # Prefer a different provider/quota_group first, then verification preference.
         candidates.sort(
             key=lambda ag: (
                 0 if ag["quota_group"] not in impl_qgroups else 1,
@@ -408,14 +584,26 @@ class AutonomousScheduler:
             )
         planned_rev = []
         for prio, tid, t, cfg in queue["ready_review"]:
-            chosen = self._select_agent_for_review(tid, t["revision"], eligible)
+            chosen = self._select_agent_for_review(tid, t["revision"], eligible, cfg)
             planned_rev.append(
                 {
                     "task": tid,
                     "role": "review",
                     "priority": prio,
                     "selected_agent": chosen["name"] if chosen else None,
-                    "reason_if_none": None if chosen else "No independent verifier outside implementing agent(s) is currently eligible",
+                    "reason_if_none": None if chosen else "No independent verifier meeting required capabilities is currently eligible",
+                }
+            )
+        planned_sup = []
+        for prio, tid, t, cfg, trig in queue.get("ready_supervise", ()):
+            chosen = self._select_agent_for_supervise(tid, t["revision"], cfg, eligible)
+            planned_sup.append(
+                {
+                    "task": tid,
+                    "role": "supervise",
+                    "trigger": trig,
+                    "priority": prio,
+                    "selected_agent": chosen["name"] if chosen else None,
                 }
             )
         return {
@@ -425,6 +613,7 @@ class AutonomousScheduler:
                 {
                     "name": ag["name"],
                     "quota_group": ag["quota_group"],
+                    "capabilities": list(ag.get("capabilities", [])),
                     "billing_mode": ag["_preflight"].billing_mode,
                     "uncertainties": list(ag["_preflight"].uncertainties),
                 }
@@ -433,6 +622,7 @@ class AutonomousScheduler:
             "blocked_agents": blocked_agents,
             "planned_implementations": planned_impl,
             "planned_reviews": planned_rev,
+            "planned_supervisions": planned_sup,
             "blocked_tasks": queue["blocked"],
         }
 
@@ -444,22 +634,18 @@ class AutonomousScheduler:
         agent_cfg: dict[str, Any],
         *,
         shared_dir_lock_active: bool = False,
+        deadline_dt: datetime | None = None,
     ) -> dict[str, Any]:
         tid = task["id"]
         agent_name = agent_cfg["name"]
         adapter: AgentAdapter = agent_cfg["_adapter"]
         attempt_id = uuid.uuid4().hex[:12]
         worker_id = f"worker-{threading.get_ident()}"
-
-        prep = prepare_task_workspace(
-            self.store.root,
-            tid,
-            isolation_mode=self.policy.workspace_isolation,
-        )
-        baseline_hashes = None if prep.is_git else hash_workspace_files(prep.working_dir)
         log_rel = Path(".research") / "logs" / f"attempt-{attempt_id}.log"
         log_abs = self.store.root / log_rel
 
+        wt_hint = str(self.store.root / ".research" / "worktrees" / tid) if self._can_isolate_worktrees() else str(self.store.root)
+        branch_hint = f"aro/{tid}" if self._can_isolate_worktrees() else None
         with self._db_write_lock:
             leased = acquire_lease(
                 self.store,
@@ -468,53 +654,63 @@ class AutonomousScheduler:
                 attempt_id,
                 worker_id,
                 ttl_seconds=self.policy.lease_ttl_seconds,
-                worktree_path=str(prep.working_dir),
-                branch=prep.branch,
+                worktree_path=wt_hint,
+                branch=branch_hint,
                 now_dt=self.clock(),
             )
             if not leased:
                 return {"task": tid, "outcome": "lease_busy", "agent": agent_name}
-            # Transition store task status -> running cleanly if not already running by same agent.
-            resume_ctx = self.store.resume(tid)
-            if resume_ctx["task"]["status"] in ("ready", "waiting"):
-                self.store.start(tid, agent_name)
-            elif resume_ctx["task"]["status"] == "running" and identity(resume_ctx["task"]["owner"] or "") != identity(agent_name):
+            try:
+                prep = prepare_task_workspace(
+                    self.store.root,
+                    tid,
+                    isolation_mode=self.policy.workspace_isolation,
+                )
+                baseline_hashes = None if prep.is_git else hash_workspace_files(prep.working_dir)
+                # Transition store task status -> running cleanly if not already running by same agent.
+                resume_ctx = self.store.resume(tid)
+                if resume_ctx["task"]["status"] in ("ready", "waiting"):
+                    self.store.start(tid, agent_name)
+                elif resume_ctx["task"]["status"] == "running" and identity(resume_ctx["task"]["owner"] or "") != identity(agent_name):
+                    release_lease(self.store, tid, attempt_id)
+                    return {"task": tid, "outcome": "owner_conflict", "agent": agent_name}
+                record_attempt_start(
+                    self.store,
+                    attempt_id=attempt_id,
+                    run_id=run_id,
+                    tid=tid,
+                    prompt_revision=task["revision"],
+                    role="implement",
+                    agent=agent_name,
+                    quota_group=agent_cfg["quota_group"],
+                    start_commit=prep.start_commit,
+                    branch=prep.branch,
+                    worktree_path=str(prep.working_dir),
+                    billing_mode=agent_cfg["_preflight"].billing_mode,
+                    log_path=log_rel.as_posix(),
+                )
+                last_cp = None
+                with self.store.transaction() as db:
+                    row = db.execute(
+                        "SELECT * FROM checkpoints WHERE task=? AND valid=1 ORDER BY rowid DESC LIMIT 1",
+                        (tid,),
+                    ).fetchone()
+                    if row:
+                        last_cp = {
+                            **dict(row),
+                            "machine_evidence": json.loads(row["machine_evidence_json"]),
+                            "ai_report": json.loads(row["ai_report_json"]),
+                        }
+                prompt_text = build_continuation_prompt(
+                    task=resume_ctx["task"],
+                    prompt_body=resume_ctx["prompt"]["body"],
+                    last_handoff=resume_ctx["handoff"],
+                    last_checkpoint=last_cp,
+                    reviews=resume_ctx["current_reviews"],
+                )
+            except Exception:
                 release_lease(self.store, tid, attempt_id)
-                return {"task": tid, "outcome": "owner_conflict", "agent": agent_name}
-            record_attempt_start(
-                self.store,
-                attempt_id=attempt_id,
-                run_id=run_id,
-                tid=tid,
-                prompt_revision=task["revision"],
-                role="implement",
-                agent=agent_name,
-                quota_group=agent_cfg["quota_group"],
-                start_commit=prep.start_commit,
-                branch=prep.branch,
-                worktree_path=str(prep.working_dir),
-                billing_mode=agent_cfg["_preflight"].billing_mode,
-                log_path=log_rel.as_posix(),
-            )
-            last_cp = None
-            with self.store.transaction() as db:
-                row = db.execute(
-                    "SELECT * FROM checkpoints WHERE task=? AND valid=1 ORDER BY rowid DESC LIMIT 1",
-                    (tid,),
-                ).fetchone()
-                if row:
-                    last_cp = {
-                        **dict(row),
-                        "machine_evidence": json.loads(row["machine_evidence_json"]),
-                        "ai_report": json.loads(row["ai_report_json"]),
-                    }
-            prompt_text = build_continuation_prompt(
-                task=resume_ctx["task"],
-                prompt_body=resume_ctx["prompt"]["body"],
-                last_handoff=resume_ctx["handoff"],
-                last_checkpoint=last_cp,
-                reviews=resume_ctx["current_reviews"],
-            )
+                raise
 
         hb_stop = threading.Event()
 
@@ -533,6 +729,7 @@ class AutonomousScheduler:
         if last_cp and last_cp.get("agent") == agent_name:
             prev_session = last_cp.get("session_id")
 
+        attempt_started_iso = iso_utc(self.clock())
         req = AgentRunRequest(
             attempt_id=attempt_id,
             task_id=tid,
@@ -541,9 +738,11 @@ class AutonomousScheduler:
             role="implement",
             session_id=prev_session,
             model=agent_cfg.get("model"),
-            timeout_seconds=self.policy.attempt_timeout_seconds,
+            timeout_seconds=self._effective_timeout_seconds(deadline_dt),
             log_path=log_abs,
             policy=self.policy,
+            agent_billing_mode=str(agent_cfg.get("billing_mode", "subscription_only")),
+            agent_spend_cap=float(agent_cfg.get("max_additional_spend", 0.0)),
         )
 
         try:
@@ -678,10 +877,26 @@ class AutonomousScheduler:
                         estimated_additional_spend=result.estimated_additional_spend_usd,
                         error_summary=result.error_message, review_handoff_id=hid,
                     )
+                    if str(task_cfg.get("fallback_policy", "allow_any_capable")) == "fail_fast":
+                        configure_task(
+                            self.store, tid, needs_human_decision=True,
+                            human_decision_reason=f"fail_fast policy halted task after {result.outcome.value}: {redact_sensitive(result.error_message)[:200]}",
+                        )
+                        record_decision(
+                            self.store, tid=tid, run_id=run_id, prompt_revision=task["revision"],
+                            decision_type="failure_escalation", actor="scheduler-policy", actor_kind="scheduler_policy",
+                            outcome="escalate_human", rationale=f"fail_fast triggered after {result.outcome.value}",
+                            escalated_to_human=True, resolved=False, now_dt=self.clock(),
+                        )
                     return {"task": tid, "outcome": result.outcome.value, "agent": agent_name}
 
                 # Outcome is SUCCESS — apply strict non-trivial validation!
-                mark_quota_available(self.store, agent_cfg["quota_group"], now_dt=self.clock())
+                mark_quota_available(
+                    self.store,
+                    agent_cfg["quota_group"],
+                    now_dt=self.clock(),
+                    not_updated_after=attempt_started_iso,
+                )
                 no_progress = (
                     not obs["all_changed_files"]
                     and not result.final_output.strip()
@@ -839,51 +1054,62 @@ class AutonomousScheduler:
         task: dict[str, Any],
         task_cfg: dict[str, Any],
         verifier_cfg: dict[str, Any],
+        *,
+        deadline_dt: datetime | None = None,
     ) -> dict[str, Any]:
         tid = task["id"]
         verifier_name = verifier_cfg["name"]
         adapter: AgentAdapter = verifier_cfg["_adapter"]
         attempt_id = uuid.uuid4().hex[:12]
         worker_id = f"verifier-{threading.get_ident()}"
-
-        prep = prepare_task_workspace(self.store.root, tid, isolation_mode=self.policy.workspace_isolation)
         log_rel = Path(".research") / "logs" / f"attempt-{attempt_id}.log"
         log_abs = self.store.root / log_rel
 
+        wt_hint = str(self.store.root / ".research" / "worktrees" / tid) if self._can_isolate_worktrees() else str(self.store.root)
+        branch_hint = f"aro/{tid}" if self._can_isolate_worktrees() else None
         with self._db_write_lock:
             if not acquire_lease(
                 self.store, tid, run_id, attempt_id, worker_id,
                 ttl_seconds=self.policy.lease_ttl_seconds,
-                worktree_path=str(prep.working_dir), branch=prep.branch, now_dt=self.clock(),
+                worktree_path=wt_hint, branch=branch_hint, now_dt=self.clock(),
             ):
                 return {"task": tid, "outcome": "lease_busy", "agent": verifier_name}
-            resume_ctx = self.store.resume(tid)
-            handoff = resume_ctx["handoff"]
-            if handoff is None or resume_ctx["task"]["status"] != "review":
+            try:
+                prep = prepare_task_workspace(self.store.root, tid, isolation_mode=self.policy.workspace_isolation)
+                resume_ctx = self.store.resume(tid)
+                handoff = resume_ctx["handoff"]
+                if handoff is None or resume_ctx["task"]["status"] != "review":
+                    release_lease(self.store, tid, attempt_id)
+                    return {"task": tid, "outcome": "not_in_review", "agent": verifier_name}
+                with self.store.transaction() as db:
+                    row = db.execute(
+                        "SELECT * FROM checkpoints WHERE task=? AND valid=1 ORDER BY rowid DESC LIMIT 1", (tid,)
+                    ).fetchone()
+                    machine_evidence = json.loads(row["machine_evidence_json"]) if row else inspect_workspace(prep.working_dir)
+                proof_note = _inspect_proof_ledgers(prep.working_dir)
+                record_attempt_start(
+                    self.store, attempt_id=attempt_id, run_id=run_id, tid=tid,
+                    prompt_revision=task["revision"], role="review", agent=verifier_name,
+                    quota_group=verifier_cfg["quota_group"], start_commit=prep.start_commit,
+                    branch=prep.branch, worktree_path=str(prep.working_dir),
+                    billing_mode=verifier_cfg["_preflight"].billing_mode, log_path=log_rel.as_posix(),
+                )
+                prompt_text = build_verification_prompt(
+                    task=resume_ctx["task"], prompt_body=resume_ctx["prompt"]["body"],
+                    handoff=handoff, machine_evidence=machine_evidence, proof_note=proof_note,
+                )
+            except Exception:
                 release_lease(self.store, tid, attempt_id)
-                return {"task": tid, "outcome": "not_in_review", "agent": verifier_name}
-            with self.store.transaction() as db:
-                row = db.execute(
-                    "SELECT * FROM checkpoints WHERE task=? AND valid=1 ORDER BY rowid DESC LIMIT 1", (tid,)
-                ).fetchone()
-                machine_evidence = json.loads(row["machine_evidence_json"]) if row else inspect_workspace(prep.working_dir)
-            proof_note = _inspect_proof_ledgers(prep.working_dir)
-            record_attempt_start(
-                self.store, attempt_id=attempt_id, run_id=run_id, tid=tid,
-                prompt_revision=task["revision"], role="review", agent=verifier_name,
-                quota_group=verifier_cfg["quota_group"], start_commit=prep.start_commit,
-                branch=prep.branch, worktree_path=str(prep.working_dir),
-                billing_mode=verifier_cfg["_preflight"].billing_mode, log_path=log_rel.as_posix(),
-            )
-            prompt_text = build_verification_prompt(
-                task=resume_ctx["task"], prompt_body=resume_ctx["prompt"]["body"],
-                handoff=handoff, machine_evidence=machine_evidence, proof_note=proof_note,
-            )
+                raise
 
+        attempt_started_iso = iso_utc(self.clock())
         req = AgentRunRequest(
             attempt_id=attempt_id, task_id=tid, prompt=prompt_text, cwd=prep.working_dir,
             role="review", model=verifier_cfg.get("model"),
-            timeout_seconds=self.policy.attempt_timeout_seconds, log_path=log_abs, policy=self.policy,
+            timeout_seconds=self._effective_timeout_seconds(deadline_dt),
+            log_path=log_abs, policy=self.policy,
+            agent_billing_mode=str(verifier_cfg.get("billing_mode", "subscription_only")),
+            agent_spend_cap=float(verifier_cfg.get("max_additional_spend", 0.0)),
         )
         result = adapter.execute(req, cancel_event=self.cancel_event)
 
@@ -903,9 +1129,26 @@ class AutonomousScheduler:
                         exit_code=result.exit_code, duration_seconds=result.duration_seconds,
                         session_id=result.session_id, error_summary=result.error_message,
                     )
+                    if count_task_attempts(self.store, tid, task["revision"], role="review") >= self.policy.max_attempts_per_task:
+                        configure_task(
+                            self.store, tid, needs_human_decision=True,
+                            human_decision_reason=f"Review attempts exhausted ({self.policy.max_attempts_per_task}): {result.outcome.value}",
+                        )
+                        record_decision(
+                            self.store, tid=tid, run_id=run_id, prompt_revision=task["revision"],
+                            decision_type="review_failure_escalation", actor="scheduler-policy",
+                            actor_kind="scheduler_policy", outcome="escalate_human",
+                            rationale=f"Review attempt budget exhausted after {result.outcome.value}",
+                            escalated_to_human=True, resolved=False, now_dt=self.clock(),
+                        )
                     return {"task": tid, "outcome": f"review_{result.outcome.value}", "agent": verifier_name}
 
-                mark_quota_available(self.store, verifier_cfg["quota_group"], now_dt=self.clock())
+                mark_quota_available(
+                    self.store,
+                    verifier_cfg["quota_group"],
+                    now_dt=self.clock(),
+                    not_updated_after=attempt_started_iso,
+                )
                 decision, note = parse_review_verdict(result.final_output)
                 self.store.review(tid, verifier_name, decision, note, handoff["id"])
                 record_attempt_finish(
@@ -920,9 +1163,57 @@ class AutonomousScheduler:
                             self.store.root, prep.branch, prep.base_branch,
                             policy=self.policy.integration_policy,
                         )
+                    dam = str(task_cfg.get("delegated_acceptance_mode", "ai_reviewed_delegated"))
+                    sup_policy = str(task_cfg.get("autonomous_decision_policy", "supervisor_routine"))
+                    sup_count = int(task_cfg.get("supervision_decisions_count", 0))
+                    if (
+                        dam == "ai_reviewed_delegated"
+                        and sup_policy != "human_only"
+                        and not task_cfg.get("supervision_required_capabilities")
+                    ):
+                        record_delegated_acceptance(
+                            self.store, tid, actor="scheduler-policy", handoff_id=handoff["id"],
+                            note=f"Independent verification passed by {verifier_name}: {note}",
+                            now_dt=self.clock(),
+                        )
+                        record_decision(
+                            self.store, tid=tid, run_id=run_id, prompt_revision=task["revision"],
+                            decision_type="delegated_acceptance", actor="scheduler-policy",
+                            actor_kind="scheduler_policy", outcome="delegated_accepted",
+                            rationale=f"Independent review passed ({verifier_name}); marked delegated-accepted without human approval.",
+                            evidence={"handoff_id": handoff["id"], "verifier": verifier_name},
+                            now_dt=self.clock(),
+                        )
+                    elif dam == "human_approved_only" or sup_policy == "human_only":
+                        record_decision(
+                            self.store, tid=tid, run_id=run_id, prompt_revision=task["revision"],
+                            decision_type="delegated_acceptance", actor="scheduler-policy",
+                            actor_kind="scheduler_policy", outcome="awaiting_human_approval",
+                            rationale=f"Independent review passed, but policy requires explicit human approval (mode={dam}, policy={sup_policy}).",
+                            evidence={"handoff_id": handoff["id"], "verifier": verifier_name},
+                            escalated_to_human=True, resolved=False, now_dt=self.clock(),
+                        )
+                    elif (
+                        dam == "ai_reviewed_delegated"
+                        and task_cfg.get("supervision_required_capabilities")
+                        and sup_count >= self.policy.max_supervision_decisions_per_task
+                    ):
+                        configure_task(
+                            self.store, tid, needs_human_decision=True,
+                            human_decision_reason=f"Supervision budget exhausted ({sup_count}/{self.policy.max_supervision_decisions_per_task}) before delegated acceptance",
+                        )
+                        record_decision(
+                            self.store, tid=tid, run_id=run_id, prompt_revision=task["revision"],
+                            decision_type="delegated_acceptance", actor="scheduler-policy",
+                            actor_kind="scheduler_policy", outcome="awaiting_human_approval",
+                            rationale="Independent review passed, but supervision decision limit exhausted; human approval required.",
+                            evidence={"handoff_id": handoff["id"], "verifier": verifier_name},
+                            escalated_to_human=True, resolved=False, now_dt=self.clock(),
+                        )
                     return {"task": tid, "outcome": "verified_pass", "agent": verifier_name}
 
                 if decision == "fail":
+                    clear_delegated_acceptance(self.store, tid)
                     cycle = increment_review_cycle(self.store, tid)
                     max_cycles = min(int(task_cfg.get("max_review_cycles", 2)), self.policy.max_review_cycles)
                     if cycle <= max_cycles:
@@ -931,19 +1222,217 @@ class AutonomousScheduler:
                             f"[Rework cycle {cycle}/{max_cycles} triggered by independent verifier {verifier_name}]:\n{note}"
                         )
                         new_rev = self.store.prompt(tid, rework_prompt, f"scheduler-rework:{verifier_name}")
+                        record_decision(
+                            self.store, tid=tid, run_id=run_id, prompt_revision=task["revision"],
+                            decision_type="review_rework", actor="scheduler-policy",
+                            actor_kind="scheduler_policy", outcome="queue_rework",
+                            rationale=f"Queued bounded rework cycle {cycle}/{max_cycles}: {note}",
+                            now_dt=self.clock(),
+                        )
                         return {"task": tid, "outcome": "rework_queued", "agent": verifier_name, "new_revision": new_rev}
                     configure_task(
                         self.store, tid, needs_human_decision=True,
                         human_decision_reason=f"Review failed and rework limit ({max_cycles}) exhausted: {note}",
                     )
+                    record_decision(
+                        self.store, tid=tid, run_id=run_id, prompt_revision=task["revision"],
+                        decision_type="review_rework", actor="scheduler-policy",
+                        actor_kind="scheduler_policy", outcome="escalate_human",
+                        rationale=f"Rework limit ({max_cycles}) exhausted: {note}",
+                        escalated_to_human=True, resolved=False, now_dt=self.clock(),
+                    )
                     return {"task": tid, "outcome": "human_decision_needed", "agent": verifier_name}
 
-                # Inconclusive review -> flag for human researcher decision.
+                # Inconclusive review: triage via AI supervisor if permitted & within budget.
+                sup_policy = str(task_cfg.get("autonomous_decision_policy", "supervisor_routine"))
+                sup_count = int(task_cfg.get("supervision_decisions_count", 0))
+                if sup_policy == "supervisor_routine" and sup_count < self.policy.max_supervision_decisions_per_task:
+                    return {"task": tid, "outcome": "pending_supervision_triage", "agent": verifier_name}
+
                 configure_task(
                     self.store, tid, needs_human_decision=True,
                     human_decision_reason=f"Independent review was inconclusive ({verifier_name}): {note}",
                 )
+                record_decision(
+                    self.store, tid=tid, run_id=run_id, prompt_revision=task["revision"],
+                    decision_type="review_inconclusive_triage", actor="scheduler-policy",
+                    actor_kind="scheduler_policy", outcome="escalate_human",
+                    rationale=f"Inconclusive review escalated ({sup_policy}, count={sup_count}): {note}",
+                    escalated_to_human=True, resolved=False, now_dt=self.clock(),
+                )
                 return {"task": tid, "outcome": "review_inconclusive", "agent": verifier_name}
+            finally:
+                release_lease(self.store, tid, attempt_id)
+
+    def _run_supervise_attempt(
+        self,
+        run_id: str,
+        task: dict[str, Any],
+        task_cfg: dict[str, Any],
+        supervisor_cfg: dict[str, Any],
+        trigger: str,
+        *,
+        deadline_dt: datetime | None = None,
+    ) -> dict[str, Any]:
+        tid = task["id"]
+        sup_name = supervisor_cfg["name"]
+        adapter: AgentAdapter = supervisor_cfg["_adapter"]
+        attempt_id = uuid.uuid4().hex[:12]
+        worker_id = f"supervisor-{threading.get_ident()}"
+        log_rel = Path(".research") / "logs" / f"attempt-{attempt_id}.log"
+        log_abs = self.store.root / log_rel
+
+        sup_policy = str(task_cfg.get("autonomous_decision_policy", "supervisor_routine"))
+        sup_count = int(task_cfg.get("supervision_decisions_count", 0))
+        if is_human_only_escalation(trigger) or sup_policy == "human_only" or sup_count >= self.policy.max_supervision_decisions_per_task:
+            with self._db_write_lock:
+                configure_task(
+                    self.store, tid, needs_human_decision=True,
+                    human_decision_reason=f"Supervision escalated to human (trigger={trigger}, policy={sup_policy}, count={sup_count})",
+                )
+                record_decision(
+                    self.store, tid=tid, run_id=run_id, prompt_revision=task["revision"],
+                    decision_type=trigger, actor="scheduler-policy", actor_kind="scheduler_policy",
+                    outcome="escalate_human", rationale="Guardrail or decision limit requires human decision",
+                    escalated_to_human=True, resolved=False, now_dt=self.clock(),
+                )
+            return {"task": tid, "outcome": "escalate_human"}
+
+        allowed_outcomes = ("accept_delegated", "queue_rework", "escalate_human") if trigger == "delegated_acceptance" else ("queue_rework", "escalate_human")
+
+        wt_hint = str(self.store.root / ".research" / "worktrees" / tid) if self._can_isolate_worktrees() else str(self.store.root)
+        branch_hint = f"aro/{tid}" if self._can_isolate_worktrees() else None
+        with self._db_write_lock:
+            if not acquire_lease(
+                self.store, tid, run_id, attempt_id, worker_id,
+                ttl_seconds=self.policy.lease_ttl_seconds,
+                worktree_path=wt_hint, branch=branch_hint, now_dt=self.clock(),
+            ):
+                return {"task": tid, "outcome": "lease_busy", "agent": sup_name}
+            try:
+                prep = prepare_task_workspace(self.store.root, tid, isolation_mode=self.policy.workspace_isolation)
+                resume_ctx = self.store.resume(tid)
+                handoff = resume_ctx["handoff"]
+                with self.store.transaction() as db:
+                    row = db.execute(
+                        "SELECT * FROM checkpoints WHERE task=? AND valid=1 ORDER BY rowid DESC LIMIT 1", (tid,)
+                    ).fetchone()
+                    machine_evidence = json.loads(row["machine_evidence_json"]) if row else inspect_workspace(prep.working_dir)
+                proof_note = _inspect_proof_ledgers(prep.working_dir)
+                record_attempt_start(
+                    self.store, attempt_id=attempt_id, run_id=run_id, tid=tid,
+                    prompt_revision=task["revision"], role="supervise", agent=sup_name,
+                    quota_group=supervisor_cfg["quota_group"], start_commit=prep.start_commit,
+                    branch=prep.branch, worktree_path=str(prep.working_dir),
+                    billing_mode=supervisor_cfg["_preflight"].billing_mode, log_path=log_rel.as_posix(),
+                )
+                prompt_text = build_supervision_prompt(
+                    trigger=trigger, task=resume_ctx["task"], prompt_body=resume_ctx["prompt"]["body"],
+                    handoff=handoff, reviews=resume_ctx["current_reviews"],
+                    machine_evidence=machine_evidence, allowed_outcomes=allowed_outcomes, proof_note=proof_note,
+                )
+            except Exception:
+                release_lease(self.store, tid, attempt_id)
+                raise
+
+        attempt_started_iso = iso_utc(self.clock())
+        # Invoke supervisor strictly in read-only ("review") sandbox mode.
+        req = AgentRunRequest(
+            attempt_id=attempt_id, task_id=tid, prompt=prompt_text, cwd=prep.working_dir,
+            role="review", model=supervisor_cfg.get("model"),
+            timeout_seconds=self._effective_timeout_seconds(deadline_dt),
+            log_path=log_abs, policy=self.policy,
+            agent_billing_mode=str(supervisor_cfg.get("billing_mode", "subscription_only")),
+            agent_spend_cap=float(supervisor_cfg.get("max_additional_spend", 0.0)),
+        )
+        result = adapter.execute(req, cancel_event=self.cancel_event)
+
+        with self._db_write_lock:
+            try:
+                if result.outcome != ExecutionOutcome.SUCCESS:
+                    if result.outcome == ExecutionOutcome.USAGE_LIMIT:
+                        mark_quota_unavailable(
+                            self.store, supervisor_cfg["quota_group"], result.error_message or "Usage limit",
+                            unavailable_until=result.reset_at, error_class="usage_limit",
+                            backoff_base=self.policy.backoff_base_seconds,
+                            backoff_max=self.policy.backoff_max_seconds,
+                            now_dt=self.clock(),
+                        )
+                    record_attempt_finish(
+                        self.store, attempt_id=attempt_id, status="failed", outcome=result.outcome.value,
+                        exit_code=result.exit_code, duration_seconds=result.duration_seconds,
+                        session_id=result.session_id, error_summary=result.error_message,
+                    )
+                    if count_task_attempts(self.store, tid, task["revision"], role="supervise") >= self.policy.max_attempts_per_task:
+                        configure_task(
+                            self.store, tid, needs_human_decision=True,
+                            human_decision_reason=f"Supervision attempts exhausted ({self.policy.max_attempts_per_task}): {result.outcome.value}",
+                        )
+                        record_decision(
+                            self.store, tid=tid, run_id=run_id, prompt_revision=task["revision"],
+                            decision_type="supervise_failure_escalation", actor="scheduler-policy",
+                            actor_kind="scheduler_policy", outcome="escalate_human",
+                            rationale=f"Supervision attempt budget exhausted after {result.outcome.value}",
+                            escalated_to_human=True, resolved=False, now_dt=self.clock(),
+                        )
+                    return {"task": tid, "outcome": f"supervise_{result.outcome.value}", "agent": sup_name}
+
+                mark_quota_available(
+                    self.store,
+                    supervisor_cfg["quota_group"],
+                    now_dt=self.clock(),
+                    not_updated_after=attempt_started_iso,
+                )
+                outcome, rationale = parse_supervisor_decision(result.final_output, allowed_outcomes)
+                count = increment_supervision_count(self.store, tid)
+                record_attempt_finish(
+                    self.store, attempt_id=attempt_id, status="succeeded", outcome=f"supervise_{outcome}",
+                    exit_code=result.exit_code, duration_seconds=result.duration_seconds,
+                    session_id=result.session_id, end_commit=prep.start_commit,
+                    review_handoff_id=handoff["id"] if handoff else None,
+                )
+
+                if outcome == "accept_delegated" and handoff is not None:
+                    record_delegated_acceptance(
+                        self.store, tid, actor=sup_name, handoff_id=handoff["id"],
+                        note=rationale, now_dt=self.clock(),
+                    )
+                    record_decision(
+                        self.store, tid=tid, run_id=run_id, prompt_revision=task["revision"],
+                        decision_type=trigger, actor=sup_name, actor_kind="supervisor_ai",
+                        outcome="delegated_accepted", rationale=rationale,
+                        evidence={"handoff_id": handoff["id"]}, now_dt=self.clock(),
+                    )
+                    return {"task": tid, "outcome": "delegated_accepted", "agent": sup_name}
+
+                if outcome == "queue_rework":
+                    max_sup = self.policy.max_supervision_decisions_per_task
+                    clear_delegated_acceptance(self.store, tid)
+                    if count <= max_sup:
+                        rework_prompt = (
+                            f"{resume_ctx['prompt']['body']}\n\n"
+                            f"[AI Supervisor rework decision ({count}/{max_sup}) by {sup_name}]:\n{rationale}"
+                        )
+                        new_rev = self.store.prompt(tid, rework_prompt, f"supervisor-ai:{sup_name}")
+                        record_decision(
+                            self.store, tid=tid, run_id=run_id, prompt_revision=task["revision"],
+                            decision_type=trigger, actor=sup_name, actor_kind="supervisor_ai",
+                            outcome="queue_rework", rationale=rationale,
+                            evidence={"new_revision": new_rev}, now_dt=self.clock(),
+                        )
+                        return {"task": tid, "outcome": "supervise_rework_queued", "agent": sup_name, "new_revision": new_rev}
+
+                configure_task(
+                    self.store, tid, needs_human_decision=True,
+                    human_decision_reason=f"Supervisor decision ({sup_name}): {rationale}",
+                )
+                record_decision(
+                    self.store, tid=tid, run_id=run_id, prompt_revision=task["revision"],
+                    decision_type=trigger, actor=sup_name, actor_kind="supervisor_ai",
+                    outcome="escalate_human", rationale=rationale,
+                    escalated_to_human=True, resolved=False, now_dt=self.clock(),
+                )
+                return {"task": tid, "outcome": "escalate_human", "agent": sup_name}
             finally:
                 release_lease(self.store, tid, attempt_id)
 
@@ -1022,20 +1511,28 @@ class AutonomousScheduler:
                     eligible, blocked_agents = self._refresh_agent_pool(now_dt=cur_dt)
                     queue = self._collect_work_queue(cur_dt)
 
-                    if not queue["ready_implement"] and not queue["ready_review"]:
+                    if not queue["ready_implement"] and not queue["ready_review"] and not queue.get("ready_supervise"):
                         stop_reason = "no_ready_tasks"
                         break
 
                     # Build up to max_concurrency independent jobs for this wave.
-                    jobs: list[tuple[str, dict[str, Any], dict[str, Any], dict[str, Any]]] = []
+                    jobs: list[tuple[str, dict[str, Any], dict[str, Any], dict[str, Any], str | None]] = []
                     busy_tasks: set[str] = set()
+
+                    for _prio, tid, t, cfg, trig in queue.get("ready_supervise", ()):
+                        if len(jobs) >= self.policy.max_concurrency:
+                            break
+                        supervisor = self._select_agent_for_supervise(tid, t["revision"], cfg, eligible)
+                        if supervisor is not None and tid not in busy_tasks:
+                            jobs.append(("supervise", t, cfg, supervisor, trig))
+                            busy_tasks.add(tid)
 
                     for _prio, tid, t, cfg in queue["ready_review"]:
                         if len(jobs) >= self.policy.max_concurrency:
                             break
-                        verifier = self._select_agent_for_review(tid, t["revision"], eligible)
+                        verifier = self._select_agent_for_review(tid, t["revision"], eligible, cfg)
                         if verifier is not None and tid not in busy_tasks:
-                            jobs.append(("review", t, cfg, verifier))
+                            jobs.append(("review", t, cfg, verifier, None))
                             busy_tasks.add(tid)
 
                     with self.store.transaction() as db:
@@ -1047,19 +1544,20 @@ class AutonomousScheduler:
                             ).fetchall()
                         }
 
+                    can_isolate = self._can_isolate_worktrees()
                     for _prio, tid, t, cfg in queue["ready_implement"]:
                         if len(jobs) >= self.policy.max_concurrency:
                             break
-                        if self.policy.workspace_isolation == "shared" and jobs:
-                            # Never run multiple file-modifying jobs concurrently on an unisolated shared directory.
+                        if not can_isolate and any(j[0] == "implement" for j in jobs):
+                            # Never run multiple file-modifying jobs concurrently without isolated git worktrees.
                             break
                         ag = self._select_agent_for_implement(cfg, eligible, last_failed_agent=last_failed_rows.get((tid, t["revision"])))
                         if ag is not None and tid not in busy_tasks:
-                            jobs.append(("implement", t, cfg, ag))
+                            jobs.append(("implement", t, cfg, ag, None))
                             busy_tasks.add(tid)
 
                     if not jobs:
-                        # Wait only if at least one cooled-down agent can legally execute or review pending work.
+                        # Wait only if a cooled-down agent meets capability + independence rules for pending work.
                         cooldown_times = self._cooldown_wait_candidates(queue, blocked_agents, cur_dt)
                         if cooldown_times and wait_cycles < self.policy.max_wait_cycles:
                             wait_cycles += 1
@@ -1069,36 +1567,52 @@ class AutonomousScheduler:
                             if cont_loop:
                                 continue
                             exit_status = wait_exit or "waiting_capacity"
-                            stop_reason = wait_reason or "all_agents_unavailable"
+                            stop_reason = wait_reason or "waiting_for_capable_capacity"
                             break
-                        exit_status = "waiting_capacity" if not eligible else "blocked"
-                        stop_reason = "all_agents_unavailable" if not eligible else "no_eligible_agent_for_pending_work"
+                        if cooldown_times:
+                            exit_status = "waiting_capacity"
+                            stop_reason = "max_wait_cycles_reached"
+                        else:
+                            exit_status = "blocked"
+                            stop_reason = "no_eligible_agent_for_pending_work"
                         break
 
                     wait_cycles = 0
-                    if self.policy.workspace_isolation == "shared" and not inspect_workspace(self.store.root)["is_git"]:
-                        with workspace_lock(self.store.root):
-                            for kind, t, cfg, ag in jobs:
-                                if kind == "implement":
-                                    self._run_implement_attempt(run_id, t, cfg, ag, shared_dir_lock_active=True)
-                                else:
-                                    self._run_review_attempt(run_id, t, cfg, ag)
-                    elif len(jobs) == 1:
-                        kind, t, cfg, ag = jobs[0]
+
+                    def _dispatch(job: tuple[str, dict[str, Any], dict[str, Any], dict[str, Any], str | None], *, shared_lock: bool = False) -> dict[str, Any]:
+                        kind, jt, jcfg, jag, jtrig = job
                         if kind == "implement":
-                            self._run_implement_attempt(run_id, t, cfg, ag)
-                        else:
-                            self._run_review_attempt(run_id, t, cfg, ag)
+                            return self._run_implement_attempt(
+                                run_id, jt, jcfg, jag, shared_dir_lock_active=shared_lock, deadline_dt=deadline_dt
+                            )
+                        if kind == "review":
+                            return self._run_review_attempt(run_id, jt, jcfg, jag, deadline_dt=deadline_dt)
+                        return self._run_supervise_attempt(
+                            run_id, jt, jcfg, jag, jtrig or "delegated_acceptance", deadline_dt=deadline_dt
+                        )
+
+                    def _await_futures(futures: set[Future[Any]]) -> None:
+                        while futures:
+                            done, futures = wait(futures, timeout=0.25, return_when=FIRST_COMPLETED)
+                            for fut in done:
+                                fut.result()
+                            if futures:
+                                with self._db_write_lock:
+                                    ctrl_now = get_run_control(self.store)
+                                if ctrl_now["state"] == "stop_requested" or (deadline_dt is not None and self.clock() >= deadline_dt):
+                                    self.cancel_event.set()
+
+                    has_impl = any(j[0] == "implement" for j in jobs)
+                    if not can_isolate and has_impl:
+                        def _run_locked_wave() -> list[dict[str, Any]]:
+                            with workspace_lock(self.store.root):
+                                return [_dispatch(job, shared_lock=True) for job in jobs]
+
+                        with ThreadPoolExecutor(max_workers=1) as pool:
+                            _await_futures({pool.submit(_run_locked_wave)})
                     else:
                         with ThreadPoolExecutor(max_workers=min(len(jobs), self.policy.max_concurrency)) as pool:
-                            futures: set[Future[dict[str, Any]]] = set()
-                            for kind, t, cfg, ag in jobs:
-                                fn = self._run_implement_attempt if kind == "implement" else self._run_review_attempt
-                                futures.add(pool.submit(fn, run_id, t, cfg, ag))
-                            while futures:
-                                done, futures = wait(futures, timeout=1.0, return_when=FIRST_COMPLETED)
-                                for fut in done:
-                                    fut.result()
+                            _await_futures({pool.submit(_dispatch, job) for job in jobs})
 
                 report = overnight_report(self.store, run_id=run_id, now_dt=self.clock())
                 finish_execution_run(

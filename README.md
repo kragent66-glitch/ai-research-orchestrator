@@ -6,7 +6,7 @@
 
 Research projects span many sessions, tools and reviewers. When a session ends or reaches a usage limit, the next agent needs the exact task specification, current state and remaining work—not a vague chat summary. This toolkit provides a durable, versioned record of that workflow, independent of any model provider.
 
-Version 0.2.0 is prepared as a manual coordination + GitHub status sync release. The active development branch (`0.3.0.dev0`) adds an optional **autonomous capacity-aware multi-agent execution scheduler** (`research agents doctor`, `research queue`, `research run`, `research overnight-report`) with strict subscription-only preflight defaults, Git worktree isolation, usage-limit failover, crash recovery, and cross-provider independent review; see [Autonomous execution](docs/autonomous-execution.md) and [Provider compatibility](docs/provider-compatibility.md).
+Version 0.2.0 is published on PyPI as the manual coordination + GitHub status sync release. The active development branch (`0.3.0.dev0`) adds an **autonomous capacity-aware multi-agent execution scheduler** (`research agents doctor`, `research queue`, `research run`, `research overnight-report`, `research decisions`) with strict capability requirements, math-reasoning wait/resume, AI supervision, delegated acceptance states, strict subscription-only preflight defaults, Git worktree isolation, usage-limit failover, crash recovery, and cross-provider independent review; see [Autonomous execution](docs/autonomous-execution.md) and [Provider compatibility](docs/provider-compatibility.md).
 
 ## Install
 
@@ -17,7 +17,7 @@ python -m pip install ai-research-orchestrator==0.1.0
 research --version
 ```
 
-The GitHub integration described below is part of `0.2.0` (not in `v0.1.0`). Once `0.2.0` is published on PyPI, install it into a virtual environment with `python -m pip install ai-research-orchestrator==0.2.0`, or install from a source checkout / the `v0.2.0` tag:
+The GitHub integration described below is included in the published `0.2.0` release (not in `v0.1.0`). Install `0.2.0` into a virtual environment with `python -m pip install ai-research-orchestrator==0.2.0`, or install from a source checkout:
 
 ```sh
 python -m venv .venv
@@ -28,7 +28,7 @@ research --version
 research --help
 ```
 
-[PyPI release 0.1.0](https://pypi.org/project/ai-research-orchestrator/0.1.0/) is published; `0.2.0` is prepared on `main` (tag `v0.2.0`) pending PyPI publication. Building locally may require setuptools/wheel or access to obtain build dependencies. For development without installing, run `PYTHONPATH=src python -m research_orchestrator --help` on Unix/macOS (set `PYTHONPATH` appropriately on Windows).
+Both [0.1.0](https://pypi.org/project/ai-research-orchestrator/0.1.0/) and [0.2.0](https://pypi.org/project/ai-research-orchestrator/0.2.0/) are published on PyPI; `0.3.0.dev0` is unreleased development work on `main`. Building locally may require setuptools/wheel or access to obtain build dependencies. For development without installing, run `PYTHONPATH=src python -m research_orchestrator --help` on Unix/macOS (set `PYTHONPATH` appropriately on Windows).
 
 ## Five-minute example
 
