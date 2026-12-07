@@ -65,6 +65,8 @@ Key enforcement rules:
   2. **Delegated-accepted** (automatically eligible under `ai_reviewed_delegated` when unblocked by `human_only` policies so downstream dependent tasks proceed unattended), and
   3. **Human-approved** (`research approve`, strictly reserved for researchers and required for `human_approved_only` tasks).
 - **Bounded AI Supervisor & Decision Registry:** Routine inconclusive-review triage or high-rigor delegated-acceptance checks invoke a read-only third-party AI supervisor (`supervision.py`, bounded by `--max-supervision-decisions`) and record structured rationales in the `decisions` table (`research decisions list|record`). Human-only triggers (Git conflicts, safety/billing ambiguity, exhausted budgets, `human_only` policies) escalate immediately with `needs_human_decision=1`.
+- **Manual Agent Reservations & Automatic Recovery:** Reserve an agent or quota group manually for interactive sessions (`research agents reserve <target> --minutes N`), release anytime (`research agents release <target>`), or reset tracked recovery state (`research agents capacity --reset <qg>`). Expired cooldowns recover automatically with telemetry (`recovery_count`, `last_recovered_at`), and `auth_required` groups recover automatically without AI token spend once preflight succeeds again.
+- **Token-Efficient Orchestration:** Same-agent session resumption uses compact delta prompts (`compact_session_resume=True`), large `machine_evidence` objects and prompt bodies are bounded (`--max-prompt-chars`), multi-cycle rework strips prior rework blocks to remain O(1), `--conserve-math-capacity` preserves math-capable capacity on non-math tasks, and deterministic ResearchProof failure/missing-evidence pre-checks short-circuit before invoking AI reviewers.
 
 ---
 
@@ -92,11 +94,12 @@ Key enforcement rules:
 | `research agents list` | List configured agents, quota groups, capabilities, and enabled status |
 | `research agents doctor` | Run binary availability and billing-mode preflight diagnostics |
 | `research agents configure <name>` | Enable/disable an agent, set quota group, preferences, or model |
+| `research agents reserve\|release\|reservations\|capacity` | Reserve agents/quota groups manually, release reservations, inspect/reset recovery state |
 | `research task depend <id> --on <dep>` | Add or `--remove` a cycle-checked dependency edge |
 | `research task configure <id>` | Set priority, task type, required capabilities (`implement`/`review`/`supervise`), `fallback_policy`, `delegated_acceptance_mode`, `decision_policy`, preferences, caps |
 | `research decisions list\|record` | Inspect or log structured scheduler, AI-supervisor, and researcher decisions |
 | `research queue` | Show dependency-ready tasks, blocked tasks, and planned agent choices |
-| `research run` | Start unattended execution (`--dry-run`, `--max-hours`, `--until`, `--agents`, `--max-concurrency`, `--max-supervision-decisions`, `--isolation`, `--integration`) |
+| `research run` | Start unattended execution (`--dry-run`, `--max-hours`, `--until`, `--agents`, `--max-concurrency`, `--max-supervision-decisions`, `--conserve-math-capacity`, `--max-prompt-chars`, `--no-deterministic-prechecks`, `--isolation`, `--integration`) |
 | `research run-status` | Show active run, active task leases, control state, and quota cooldowns |
 | `research pause` / `resume-run` / `stop` | Pause, resume, or trigger emergency stop of a running scheduler |
 | `research overnight-report` | Print concise human or `--format json` report of progress, switches, files, and spending uncertainty |

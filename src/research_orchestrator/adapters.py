@@ -92,6 +92,8 @@ class AgentRunResult:
     events_count: int = 0
     command_redacted: str = ""
     log_path: str | None = None
+    input_tokens: int | None = None
+    output_tokens: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -108,6 +110,8 @@ class AgentRunResult:
             "events_count": self.events_count,
             "command_redacted": self.command_redacted,
             "log_path": redact_sensitive(self.log_path) if self.log_path else None,
+            "input_tokens": self.input_tokens,
+            "output_tokens": self.output_tokens,
         }
 
 
@@ -363,6 +367,40 @@ def _extract_reset_at_from_events(events: list[dict[str, Any]]) -> str | None:
             except (OverflowError, OSError, ValueError):
                 pass
     return None
+
+
+def _extract_usage_from_events(events: list[dict[str, Any]]) -> tuple[int | None, int | None]:
+    """Extract provider-reported token counts from structured JSON events; return (None, None) when absent."""
+    total_in = 0
+    total_out = 0
+    saw_in = False
+    saw_out = False
+    for ev in events:
+        if not isinstance(ev, dict):
+            continue
+        usage = ev.get("usage")
+        if not isinstance(usage, dict):
+            msg = ev.get("message")
+            if isinstance(msg, dict) and isinstance(msg.get("usage"), dict):
+                usage = msg["usage"]
+        if not isinstance(usage, dict):
+            continue
+        ev_type = str(ev.get("type", "")).casefold()
+        # Prefer terminal result/turn.completed totals when present rather than double counting.
+        in_val = usage.get("input_tokens")
+        out_val = usage.get("output_tokens")
+        if ev_type in ("result", "turn.completed"):
+            in_t = int(in_val) if isinstance(in_val, (int, float)) else None
+            out_t = int(out_val) if isinstance(out_val, (int, float)) else None
+            if in_t is not None or out_t is not None:
+                return in_t, out_t
+        if isinstance(in_val, (int, float)):
+            total_in += int(in_val)
+            saw_in = True
+        if isinstance(out_val, (int, float)):
+            total_out += int(out_val)
+            saw_out = True
+    return (total_in if saw_in else None), (total_out if saw_out else None)
 
 
 def _paid_mode_authorized(
@@ -833,6 +871,7 @@ class ClaudeCodeAdapter(AgentAdapter):
             if outcome == ExecutionOutcome.USAGE_LIMIT
             else None
         )
+        in_tokens, out_tokens = _extract_usage_from_events(raw["events"])
         err = "" if outcome == ExecutionOutcome.SUCCESS else redact_sensitive(raw["stderr"] or raw["final_output"] or f"exit={raw['exit_code']}")[:500]
         return AgentRunResult(
             outcome=outcome,
@@ -847,6 +886,8 @@ class ClaudeCodeAdapter(AgentAdapter):
             events_count=len(raw["events"]),
             command_redacted=redacted_cmd,
             log_path=str(request.log_path) if request.log_path else None,
+            input_tokens=in_tokens,
+            output_tokens=out_tokens,
         )
 
 
@@ -997,6 +1038,7 @@ class CodexAdapter(AgentAdapter):
         )
         combined_text = "\n".join((raw["final_output"], raw["stdout"], raw["stderr"]))
         reset_at = parse_reset_time(combined_text) if outcome == ExecutionOutcome.USAGE_LIMIT else None
+        in_tokens, out_tokens = _extract_usage_from_events(raw["events"])
         err = "" if outcome == ExecutionOutcome.SUCCESS else redact_sensitive(raw["stderr"] or raw["final_output"] or f"exit={raw['exit_code']}")[:500]
         return AgentRunResult(
             outcome=outcome,
@@ -1011,6 +1053,8 @@ class CodexAdapter(AgentAdapter):
             events_count=len(raw["events"]),
             command_redacted=redacted_cmd,
             log_path=str(request.log_path) if request.log_path else None,
+            input_tokens=in_tokens,
+            output_tokens=out_tokens,
         )
 
 
@@ -1144,6 +1188,7 @@ class AntigravityAdapter(AgentAdapter):
             provider="antigravity", exit_code=raw["exit_code"], stdout=raw["stdout"],
             stderr=raw["stderr"], events=raw["events"], timed_out=raw["timed_out"],
         )
+        in_tokens, out_tokens = _extract_usage_from_events(raw["events"])
         return AgentRunResult(
             outcome=outcome, exit_code=raw["exit_code"], session_id=raw["session_id"],
             summary=redact_sensitive(raw["final_output"][:400]), final_output=raw["final_output"],
@@ -1152,6 +1197,7 @@ class AntigravityAdapter(AgentAdapter):
             billing_mode=preflight.billing_mode, duration_seconds=raw["duration_seconds"],
             events_count=len(raw["events"]), command_redacted=" ".join(shlex.quote(arg) for arg in cmd) + " <stdin:PROMPT>",
             log_path=str(request.log_path) if request.log_path else None,
+            input_tokens=in_tokens, output_tokens=out_tokens,
         )
 
 
@@ -1265,6 +1311,7 @@ class GeminiCLIAdapter(AgentAdapter):
             provider="gemini", exit_code=raw["exit_code"], stdout=raw["stdout"],
             stderr=raw["stderr"], events=raw["events"], timed_out=raw["timed_out"],
         )
+        in_tokens, out_tokens = _extract_usage_from_events(raw["events"])
         return AgentRunResult(
             outcome=outcome, exit_code=raw["exit_code"], session_id=raw["session_id"],
             summary=redact_sensitive(raw["final_output"][:400]), final_output=raw["final_output"],
@@ -1273,6 +1320,7 @@ class GeminiCLIAdapter(AgentAdapter):
             billing_mode=preflight.billing_mode, duration_seconds=raw["duration_seconds"],
             events_count=len(raw["events"]), command_redacted=" ".join(shlex.quote(arg) for arg in cmd) + " <stdin:PROMPT>",
             log_path=str(request.log_path) if request.log_path else None,
+            input_tokens=in_tokens, output_tokens=out_tokens,
         )
 
 

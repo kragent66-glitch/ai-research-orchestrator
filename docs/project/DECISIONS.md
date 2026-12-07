@@ -39,3 +39,7 @@
 10. **Strict separation of machine-observed state, AI reports, and human scientific approval**
     - *Context:* Abrupt terminations, invalid checkpoints, or empty exit-0 responses can otherwise masquerade as completed research.
     - *Decision:* Reject malformed checkpoint blocks (`valid=0`), reconcile stale leases into conservative `crash_recovery` checkpoints from machine-observed Git/file evidence, never overwrite conflicting branches automatically, and never invoke `Store.approve()` from the autonomous scheduler.
+
+11. **Manual agent/quota-group reservations, automatic quota/auth recovery & token-efficient orchestration (`0.3.0.dev0`)**
+    - *Context:* Researchers occasionally need to reserve a subscription for interactive work without breaking autonomous scheduling, and unattended runs should conserve AI capacity and report only verified provider token metrics.
+    - *Decision:* Add additive `agent_reservations` table and `research agents reserve|release|reservations|capacity` commands (timed reservations support bounded waits/auto-expiry while indefinite reservations never trigger empty sleeps); recover `auth_required` quota groups automatically when preflight passes again; compact resumed sessions, machine evidence, and O(1) rework prompts; support `--conserve-math-capacity` and zero-token deterministic ResearchProof pre-review checks; add optional `--proof-ledger` / `--require-human-proof` gate on `research approve` (Issue #8) while leaving Issues #7/#9 and external PRs untouched.

@@ -26,6 +26,7 @@ from .checkpoint import (
     build_verification_prompt,
     parse_and_validate_ai_checkpoint,
     parse_review_verdict,
+    strip_rework_history,
 )
 from .isolation import (
     commit_worktree_for_review,
@@ -61,6 +62,7 @@ from .runtime_state import (
     increment_review_cycle,
     increment_supervision_count,
     iso_utc,
+    list_active_reservations,
     list_agent_configs,
     list_decisions,
     mark_quota_available,
@@ -110,6 +112,26 @@ def _inspect_proof_ledgers(directory: Path) -> str | None:
     return "\n".join(summaries) if summaries else None
 
 
+def _deterministic_proof_failure(directory: Path) -> str | None:
+    """Return a concise failure reason if a ResearchProof ledger is broken or has failing claims."""
+    candidates = [directory / "claims.json", directory / "proof.json"]
+    candidates.extend(sorted(directory.glob("*.proof.json")))
+    seen: set[Path] = set()
+    for path in candidates:
+        resolved = path.resolve()
+        if resolved in seen or not path.is_file():
+            continue
+        seen.add(resolved)
+        try:
+            res = proof_audit(path, proof_load(path))
+        except (LedgerError, OSError, json.JSONDecodeError) as exc:
+            return f"Deterministic ResearchProof pre-check failed on {path.name}: {redact_sensitive(str(exc))}"
+        failed_ids = [str(cl.get("id", "?")) for cl in res.get("claims", []) if cl.get("status") in ("failed", "missing")]
+        if failed_ids:
+            return f"Deterministic ResearchProof pre-check failed on {path.name}: failed claim(s) {', '.join(failed_ids)}"
+    return None
+
+
 class AutonomousScheduler:
     """Deterministic Python scheduler independent of any LLM."""
 
@@ -151,6 +173,9 @@ class AutonomousScheduler:
     ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
         configs = seed_default_agents(self.store)
         capacity = get_provider_capacity(self.store, now_dt=now_dt)
+        reservations = list_active_reservations(self.store, now_dt=now_dt)
+        reserved_agents = {identity(r["target_name"]): r for r in reservations if r["target_kind"] == "agent"}
+        reserved_qgroups = {str(r["target_name"]): r for r in reservations if r["target_kind"] == "quota_group"}
         eligible: list[dict[str, Any]] = []
         blocked: dict[str, dict[str, Any]] = {}
 
@@ -162,8 +187,46 @@ class AutonomousScheduler:
             if self.policy.allowed_agents is not None and identity(name) not in {identity(x) for x in self.policy.allowed_agents}:
                 blocked[name] = {"reason": "excluded_by_run_policy"}
                 continue
+            res = reserved_agents.get(identity(name)) or reserved_qgroups.get(str(cfg["quota_group"]))
+            if res is not None:
+                blocked[name] = {
+                    "reason": "reserved_manual",
+                    "quota_group": cfg["quota_group"],
+                    "reservation_id": res["id"],
+                    "reserved_by": res["reserved_by"],
+                    "unavailable_until": res.get("reserved_until"),
+                    "detail": res.get("reason") or f"Manually reserved by {res['reserved_by']}",
+                }
+                continue
             cap_info = capacity.get(cfg["quota_group"], {"status": "available"})
-            if cap_info["status"] != "available":
+            adapter = self._adapter_for(cfg)
+            preflight = None
+            if cap_info["status"] == "auth_required":
+                if adapter.adapter_type != "simulated" or getattr(adapter, "_preflight_handler", None) is not None:
+                    preflight = adapter.preflight_billing(
+                        self.policy,
+                        agent_billing_mode=str(cfg.get("billing_mode", "subscription_only")),
+                        agent_spend_cap=float(cfg.get("max_additional_spend", 0.0)),
+                    )
+                    if preflight.eligible:
+                        mark_quota_available(self.store, cfg["quota_group"], now_dt=now_dt)
+                    else:
+                        blocked[name] = {
+                            "reason": "quota_group_auth_required",
+                            "quota_group": cfg["quota_group"],
+                            "unavailable_until": cap_info.get("unavailable_until"),
+                            "detail": preflight.reason or cap_info.get("reason", ""),
+                        }
+                        continue
+                else:
+                    blocked[name] = {
+                        "reason": "quota_group_auth_required",
+                        "quota_group": cfg["quota_group"],
+                        "unavailable_until": cap_info.get("unavailable_until"),
+                        "detail": cap_info.get("reason", ""),
+                    }
+                    continue
+            elif cap_info["status"] != "available":
                 blocked[name] = {
                     "reason": f"quota_group_{cap_info['status']}",
                     "quota_group": cfg["quota_group"],
@@ -171,12 +234,12 @@ class AutonomousScheduler:
                     "detail": cap_info.get("reason", ""),
                 }
                 continue
-            adapter = self._adapter_for(cfg)
-            preflight = adapter.preflight_billing(
-                self.policy,
-                agent_billing_mode=str(cfg.get("billing_mode", "subscription_only")),
-                agent_spend_cap=float(cfg.get("max_additional_spend", 0.0)),
-            )
+            if preflight is None:
+                preflight = adapter.preflight_billing(
+                    self.policy,
+                    agent_billing_mode=str(cfg.get("billing_mode", "subscription_only")),
+                    agent_spend_cap=float(cfg.get("max_additional_spend", 0.0)),
+                )
             if not preflight.eligible:
                 blocked[name] = {
                     "reason": "preflight_rejected",
@@ -389,18 +452,26 @@ class AutonomousScheduler:
         if not capable:
             return None
         preferred = [identity(a) for a in task_cfg.get("preferred_agents", [])]
+        req_caps = set(self._required_capabilities_for("implement", task_cfg))
+        conserve_math = (
+            self.policy.conserve_scarce_capabilities
+            and CAPABILITY_ADVANCED_MATH not in req_caps
+            and not preferred
+        )
         task_type = str(task_cfg.get("task_type", "general")).casefold()
 
-        def score(ag: dict[str, Any]) -> tuple[int, int, int, int, str]:
+        def score(ag: dict[str, Any]) -> tuple[int, int, int, int, int, int, str]:
             name = identity(ag["name"])
+            caps_cf = [c.casefold() for c in ag.get("capabilities", [])]
             not_last_failed = 1 if (last_failed_agent is None or name != identity(last_failed_agent)) else 0
             in_task_pref = 1 if name in preferred else 0
+            conserve_bonus = 1 if (conserve_math and CAPABILITY_ADVANCED_MATH not in caps_cf) else 0
             in_agent_pref = 1 if task_type in [p.casefold() for p in ag.get("task_preferences", [])] else 0
-            in_caps = 1 if task_type in [c.casefold() for c in ag.get("capabilities", [])] else 0
+            in_caps = 1 if task_type in caps_cf else 0
             pref_order = -preferred.index(name) if name in preferred else 0
-            return (not_last_failed, in_task_pref, in_agent_pref, in_caps, pref_order, name)
+            return (not_last_failed, in_task_pref, conserve_bonus, in_agent_pref, in_caps, pref_order, name)
 
-        ranked = sorted(capable, key=lambda ag: (-score(ag)[0], -score(ag)[1], -score(ag)[2], -score(ag)[3], -score(ag)[4], ag["name"]))
+        ranked = sorted(capable, key=lambda ag: (-score(ag)[0], -score(ag)[1], -score(ag)[2], -score(ag)[3], -score(ag)[4], -score(ag)[5], ag["name"]))
         return ranked[0]
 
     def _select_agent_for_supervise(
@@ -446,7 +517,7 @@ class AutonomousScheduler:
         cooled = {
             identity(name): parse_iso(str(info.get("unavailable_until")))
             for name, info in blocked_agents.items()
-            if info.get("reason") == "quota_group_cooldown" and info.get("unavailable_until")
+            if info.get("reason") in ("quota_group_cooldown", "reserved_manual") and info.get("unavailable_until")
         }
         cooled = {name: dt for name, dt in cooled.items() if dt is not None and dt > cur_dt}
         if not cooled:
@@ -674,6 +745,30 @@ class AutonomousScheduler:
                 elif resume_ctx["task"]["status"] == "running" and identity(resume_ctx["task"]["owner"] or "") != identity(agent_name):
                     release_lease(self.store, tid, attempt_id)
                     return {"task": tid, "outcome": "owner_conflict", "agent": agent_name}
+                last_cp = None
+                with self.store.transaction() as db:
+                    row = db.execute(
+                        "SELECT * FROM checkpoints WHERE task=? AND valid=1 ORDER BY rowid DESC LIMIT 1",
+                        (tid,),
+                    ).fetchone()
+                    if row:
+                        last_cp = {
+                            **dict(row),
+                            "machine_evidence": json.loads(row["machine_evidence_json"]),
+                            "ai_report": json.loads(row["ai_report_json"]),
+                        }
+                prev_session = None
+                if last_cp and last_cp.get("agent") == agent_name:
+                    prev_session = last_cp.get("session_id")
+                prompt_text = build_continuation_prompt(
+                    task=resume_ctx["task"],
+                    prompt_body=resume_ctx["prompt"]["body"],
+                    last_handoff=resume_ctx["handoff"],
+                    last_checkpoint=last_cp,
+                    reviews=resume_ctx["current_reviews"],
+                    compact_session_resume=bool(prev_session),
+                    max_prompt_chars=self.policy.max_prompt_chars,
+                )
                 record_attempt_start(
                     self.store,
                     attempt_id=attempt_id,
@@ -688,25 +783,8 @@ class AutonomousScheduler:
                     worktree_path=str(prep.working_dir),
                     billing_mode=agent_cfg["_preflight"].billing_mode,
                     log_path=log_rel.as_posix(),
-                )
-                last_cp = None
-                with self.store.transaction() as db:
-                    row = db.execute(
-                        "SELECT * FROM checkpoints WHERE task=? AND valid=1 ORDER BY rowid DESC LIMIT 1",
-                        (tid,),
-                    ).fetchone()
-                    if row:
-                        last_cp = {
-                            **dict(row),
-                            "machine_evidence": json.loads(row["machine_evidence_json"]),
-                            "ai_report": json.loads(row["ai_report_json"]),
-                        }
-                prompt_text = build_continuation_prompt(
-                    task=resume_ctx["task"],
-                    prompt_body=resume_ctx["prompt"]["body"],
-                    last_handoff=resume_ctx["handoff"],
-                    last_checkpoint=last_cp,
-                    reviews=resume_ctx["current_reviews"],
+                    prompt_chars=len(prompt_text),
+                    session_reused=bool(prev_session),
                 )
             except Exception:
                 release_lease(self.store, tid, attempt_id)
@@ -724,10 +802,6 @@ class AutonomousScheduler:
 
         hb_thread = threading.Thread(target=_heartbeat, daemon=True)
         hb_thread.start()
-
-        prev_session = None
-        if last_cp and last_cp.get("agent") == agent_name:
-            prev_session = last_cp.get("session_id")
 
         attempt_started_iso = iso_utc(self.clock())
         req = AgentRunRequest(
@@ -808,6 +882,8 @@ class AutonomousScheduler:
                         session_id=result.session_id, end_commit=end_commit,
                         estimated_additional_spend=result.estimated_additional_spend_usd,
                         error_summary=result.error_message, review_handoff_id=hid,
+                        output_chars=len(result.final_output),
+                        input_tokens=result.input_tokens, output_tokens=result.output_tokens,
                     )
                     return {"task": tid, "outcome": result.outcome.value, "agent": agent_name, "failover": True}
 
@@ -876,6 +952,8 @@ class AutonomousScheduler:
                         session_id=result.session_id, end_commit=end_commit,
                         estimated_additional_spend=result.estimated_additional_spend_usd,
                         error_summary=result.error_message, review_handoff_id=hid,
+                        output_chars=len(result.final_output),
+                        input_tokens=result.input_tokens, output_tokens=result.output_tokens,
                     )
                     if str(task_cfg.get("fallback_policy", "allow_any_capable")) == "fail_fast":
                         configure_task(
@@ -948,6 +1026,8 @@ class AutonomousScheduler:
                         session_id=result.session_id, end_commit=end_commit,
                         estimated_additional_spend=result.estimated_additional_spend_usd,
                         error_summary=reason, review_handoff_id=hid,
+                        output_chars=len(result.final_output),
+                        input_tokens=result.input_tokens, output_tokens=result.output_tokens,
                     )
                     return {"task": tid, "outcome": "partial_or_invalid", "agent": agent_name}
 
@@ -1006,6 +1086,8 @@ class AutonomousScheduler:
                             session_id=result.session_id, end_commit=end_commit,
                             estimated_additional_spend=result.estimated_additional_spend_usd,
                             error_summary="File overlap or merge conflict detected", review_handoff_id=hid,
+                            output_chars=len(result.final_output),
+                            input_tokens=result.input_tokens, output_tokens=result.output_tokens,
                         )
                         return {"task": tid, "outcome": "conflict_detected", "agent": agent_name, "conflicts": conflict_info}
 
@@ -1043,6 +1125,8 @@ class AutonomousScheduler:
                     session_id=result.session_id, end_commit=end_commit,
                     estimated_additional_spend=result.estimated_additional_spend_usd,
                     review_handoff_id=hid,
+                    output_chars=len(result.final_output),
+                    input_tokens=result.input_tokens, output_tokens=result.output_tokens,
                 )
                 return {"task": tid, "outcome": "ready_for_review", "agent": agent_name, "handoff_id": hid}
             finally:
@@ -1087,16 +1171,66 @@ class AutonomousScheduler:
                     ).fetchone()
                     machine_evidence = json.loads(row["machine_evidence_json"]) if row else inspect_workspace(prep.working_dir)
                 proof_note = _inspect_proof_ledgers(prep.working_dir)
+                det_fail = _deterministic_proof_failure(prep.working_dir) if self.policy.deterministic_prechecks else None
+                if det_fail:
+                    record_attempt_start(
+                        self.store, attempt_id=attempt_id, run_id=run_id, tid=tid,
+                        prompt_revision=task["revision"], role="review", agent="deterministic-precheck",
+                        quota_group="local-deterministic", start_commit=prep.start_commit,
+                        branch=prep.branch, worktree_path=str(prep.working_dir),
+                        billing_mode="none", log_path=None, prompt_chars=0,
+                    )
+                    self.store.review(tid, "deterministic-precheck", "fail", det_fail, handoff["id"])
+                    record_attempt_finish(
+                        self.store, attempt_id=attempt_id, status="succeeded", outcome="deterministic_precheck_fail",
+                        exit_code=0, duration_seconds=0.0, end_commit=prep.start_commit,
+                        review_handoff_id=handoff["id"], error_summary=det_fail,
+                    )
+                    clear_delegated_acceptance(self.store, tid)
+                    cycle = increment_review_cycle(self.store, tid)
+                    max_cycles = min(int(task_cfg.get("max_review_cycles", 2)), self.policy.max_review_cycles)
+                    if cycle <= max_cycles:
+                        base_prompt = strip_rework_history(resume_ctx["prompt"]["body"])
+                        rework_prompt = (
+                            f"{base_prompt}\n\n"
+                            f"[Rework cycle {cycle}/{max_cycles} triggered by independent verifier deterministic-precheck]:\n{det_fail}"
+                        )
+                        new_rev = self.store.prompt(tid, rework_prompt, "scheduler-precheck")
+                        record_decision(
+                            self.store, tid=tid, run_id=run_id, prompt_revision=task["revision"],
+                            decision_type="review_rework", actor="deterministic-precheck",
+                            actor_kind="scheduler_policy", outcome="queue_rework",
+                            rationale=f"Zero-token ResearchProof pre-check failed (cycle {cycle}/{max_cycles}): {det_fail}",
+                            now_dt=self.clock(),
+                        )
+                        release_lease(self.store, tid, attempt_id)
+                        return {"task": tid, "outcome": "deterministic_precheck_fail", "agent": "deterministic-precheck", "new_revision": new_rev}
+                    configure_task(
+                        self.store, tid, needs_human_decision=True,
+                        human_decision_reason=f"Deterministic pre-check failed and rework limit ({max_cycles}) exhausted: {det_fail}",
+                    )
+                    record_decision(
+                        self.store, tid=tid, run_id=run_id, prompt_revision=task["revision"],
+                        decision_type="review_rework", actor="deterministic-precheck",
+                        actor_kind="scheduler_policy", outcome="escalate_human",
+                        rationale=f"Zero-token pre-check rework limit ({max_cycles}) exhausted: {det_fail}",
+                        escalated_to_human=True, resolved=False, now_dt=self.clock(),
+                    )
+                    release_lease(self.store, tid, attempt_id)
+                    return {"task": tid, "outcome": "human_decision_needed", "agent": "deterministic-precheck"}
+
+                prompt_text = build_verification_prompt(
+                    task=resume_ctx["task"], prompt_body=resume_ctx["prompt"]["body"],
+                    handoff=handoff, machine_evidence=machine_evidence, proof_note=proof_note,
+                    max_prompt_chars=self.policy.max_prompt_chars,
+                )
                 record_attempt_start(
                     self.store, attempt_id=attempt_id, run_id=run_id, tid=tid,
                     prompt_revision=task["revision"], role="review", agent=verifier_name,
                     quota_group=verifier_cfg["quota_group"], start_commit=prep.start_commit,
                     branch=prep.branch, worktree_path=str(prep.working_dir),
                     billing_mode=verifier_cfg["_preflight"].billing_mode, log_path=log_rel.as_posix(),
-                )
-                prompt_text = build_verification_prompt(
-                    task=resume_ctx["task"], prompt_body=resume_ctx["prompt"]["body"],
-                    handoff=handoff, machine_evidence=machine_evidence, proof_note=proof_note,
+                    prompt_chars=len(prompt_text),
                 )
             except Exception:
                 release_lease(self.store, tid, attempt_id)
@@ -1128,6 +1262,8 @@ class AutonomousScheduler:
                         self.store, attempt_id=attempt_id, status="failed", outcome=result.outcome.value,
                         exit_code=result.exit_code, duration_seconds=result.duration_seconds,
                         session_id=result.session_id, error_summary=result.error_message,
+                        output_chars=len(result.final_output),
+                        input_tokens=result.input_tokens, output_tokens=result.output_tokens,
                     )
                     if count_task_attempts(self.store, tid, task["revision"], role="review") >= self.policy.max_attempts_per_task:
                         configure_task(
@@ -1155,6 +1291,8 @@ class AutonomousScheduler:
                     self.store, attempt_id=attempt_id, status="succeeded", outcome=f"review_{decision}",
                     exit_code=result.exit_code, duration_seconds=result.duration_seconds,
                     session_id=result.session_id, end_commit=prep.start_commit, review_handoff_id=handoff["id"],
+                    output_chars=len(result.final_output),
+                    input_tokens=result.input_tokens, output_tokens=result.output_tokens,
                 )
 
                 if decision == "pass":
@@ -1217,8 +1355,9 @@ class AutonomousScheduler:
                     cycle = increment_review_cycle(self.store, tid)
                     max_cycles = min(int(task_cfg.get("max_review_cycles", 2)), self.policy.max_review_cycles)
                     if cycle <= max_cycles:
+                        base_prompt = strip_rework_history(resume_ctx["prompt"]["body"])
                         rework_prompt = (
-                            f"{resume_ctx['prompt']['body']}\n\n"
+                            f"{base_prompt}\n\n"
                             f"[Rework cycle {cycle}/{max_cycles} triggered by independent verifier {verifier_name}]:\n{note}"
                         )
                         new_rev = self.store.prompt(tid, rework_prompt, f"scheduler-rework:{verifier_name}")
@@ -1319,17 +1458,19 @@ class AutonomousScheduler:
                     ).fetchone()
                     machine_evidence = json.loads(row["machine_evidence_json"]) if row else inspect_workspace(prep.working_dir)
                 proof_note = _inspect_proof_ledgers(prep.working_dir)
+                prompt_text = build_supervision_prompt(
+                    trigger=trigger, task=resume_ctx["task"], prompt_body=resume_ctx["prompt"]["body"],
+                    handoff=handoff, reviews=resume_ctx["current_reviews"],
+                    machine_evidence=machine_evidence, allowed_outcomes=allowed_outcomes, proof_note=proof_note,
+                    max_prompt_chars=min(self.policy.max_prompt_chars, 14000),
+                )
                 record_attempt_start(
                     self.store, attempt_id=attempt_id, run_id=run_id, tid=tid,
                     prompt_revision=task["revision"], role="supervise", agent=sup_name,
                     quota_group=supervisor_cfg["quota_group"], start_commit=prep.start_commit,
                     branch=prep.branch, worktree_path=str(prep.working_dir),
                     billing_mode=supervisor_cfg["_preflight"].billing_mode, log_path=log_rel.as_posix(),
-                )
-                prompt_text = build_supervision_prompt(
-                    trigger=trigger, task=resume_ctx["task"], prompt_body=resume_ctx["prompt"]["body"],
-                    handoff=handoff, reviews=resume_ctx["current_reviews"],
-                    machine_evidence=machine_evidence, allowed_outcomes=allowed_outcomes, proof_note=proof_note,
+                    prompt_chars=len(prompt_text),
                 )
             except Exception:
                 release_lease(self.store, tid, attempt_id)
@@ -1362,6 +1503,8 @@ class AutonomousScheduler:
                         self.store, attempt_id=attempt_id, status="failed", outcome=result.outcome.value,
                         exit_code=result.exit_code, duration_seconds=result.duration_seconds,
                         session_id=result.session_id, error_summary=result.error_message,
+                        output_chars=len(result.final_output),
+                        input_tokens=result.input_tokens, output_tokens=result.output_tokens,
                     )
                     if count_task_attempts(self.store, tid, task["revision"], role="supervise") >= self.policy.max_attempts_per_task:
                         configure_task(
@@ -1390,6 +1533,8 @@ class AutonomousScheduler:
                     exit_code=result.exit_code, duration_seconds=result.duration_seconds,
                     session_id=result.session_id, end_commit=prep.start_commit,
                     review_handoff_id=handoff["id"] if handoff else None,
+                    output_chars=len(result.final_output),
+                    input_tokens=result.input_tokens, output_tokens=result.output_tokens,
                 )
 
                 if outcome == "accept_delegated" and handoff is not None:
@@ -1409,8 +1554,9 @@ class AutonomousScheduler:
                     max_sup = self.policy.max_supervision_decisions_per_task
                     clear_delegated_acceptance(self.store, tid)
                     if count <= max_sup:
+                        base_prompt = strip_rework_history(resume_ctx["prompt"]["body"])
                         rework_prompt = (
-                            f"{resume_ctx['prompt']['body']}\n\n"
+                            f"{base_prompt}\n\n"
                             f"[AI Supervisor rework decision ({count}/{max_sup}) by {sup_name}]:\n{rationale}"
                         )
                         new_rev = self.store.prompt(tid, rework_prompt, f"supervisor-ai:{sup_name}")
@@ -1540,7 +1686,7 @@ class AutonomousScheduler:
                             (r["task"], r["prompt_revision"]): r["agent"]
                             for r in db.execute(
                                 "SELECT task, prompt_revision, agent FROM execution_attempts "
-                                "WHERE role='implement' AND status != 'succeeded' ORDER BY rowid ASC"
+                                "WHERE role='implement' AND status NOT IN ('succeeded', 'partial') ORDER BY rowid ASC"
                             ).fetchall()
                         }
 

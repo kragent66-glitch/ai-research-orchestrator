@@ -59,6 +59,18 @@ python -m researchproof audit claims.json --require-human --format json
 
 Exit codes: 0 = every claim has a matching passing review under the chosen policy; 1 = one or more claims require attention; 2 = invalid input or I/O error. The machine-readable JSON includes current fingerprints, review notes and the count of stale reviews.
 
+## Optional orchestrator approval gate (`research approve --proof-ledger`)
+
+When approving an orchestrator task (`research approve`), researchers may opt into verifying a linked ResearchProof ledger before recording approval:
+
+```sh
+research approve TASK-1 --researcher <name> --handoff-id <id> \
+  --note "Checked artifacts and ledger" \
+  --proof-ledger claims.json --require-human-proof
+```
+
+If any claim is unreviewed, missing, stale, failing, inconclusive, or lacks a passing human review when `--require-human-proof` is supplied, `research approve` refuses without changing task status. Passing fingerprints confirm file-state matching, not mathematical truth.
+
 ## GitHub CI integration
 
 Run the same audit on every relevant manuscript or code change. Adapt the following command for your own repository (the included CI only runs software tests):

@@ -4,14 +4,14 @@
 **Project:** `mahsagoli91/ai-research-orchestrator`  
 **Published PyPI Version:** `0.2.0` (`0.1.0` also published, MIT)  
 **Latest Release Baseline (Published):** `0.2.0` (`6b6ec3f` / tag `v0.2.0`)  
-**Active Development Branch:** `feature/autonomous-supervision-v0.3` (`0.3.0.dev0`)
+**Active Development Branch:** `feature/reservations-token-efficiency-v0.3` (`0.3.0.dev0`)
 
 ## Branches and Tags
 
 | Item | State | Reference | Notes |
 |---|---|---|---|
-| `main` | Published `v0.2.0` + merged autonomous scheduler baseline | `1636622` | PR #12 (`v0.2.0`) & PR #13 merged; annotated tag `v0.2.0` (`38a92cd`) -> `6b6ec3f` |
-| `feature/autonomous-supervision-v0.3` | Active `0.3.0.dev0` capability, supervision & Codex audit fixes | Feature PR -> `main` | Adds strict capability routing, math wait/resume, delegated acceptance, AI supervisor, `decisions` registry, and 11 Codex audit fixes |
+| `main` | Published `v0.2.0` + merged PR #13 & PR #14 | `b4963c9` | PR #12 (`v0.2.0`), PR #13, and PR #14 merged; annotated tag `v0.2.0` (`38a92cd`) -> `6b6ec3f` |
+| `feature/reservations-token-efficiency-v0.3` | Active `0.3.0.dev0` reservations, recovery, token efficiency & proof gate | Feature PR -> `main` | Adds manual reservations, auto quota/auth recovery telemetry, compact session/rework prompts, math capacity conservation, deterministic proof precheck, and `approve --proof-ledger` (Issue #8) |
 | `v0.2.0a1` tag | Preserved unpublished checkpoint | `8df3c2a` -> `ce85651` | Historical alpha checkpoint; never published to PyPI |
 | `v0.2.0` tag & PyPI release | **Published on PyPI** | `38a92cd` -> `6b6ec3f` | Published via Trusted Publishing from `main` |
 

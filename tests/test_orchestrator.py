@@ -335,4 +335,89 @@ class PrivacyTests(unittest.TestCase):
     def test_git_directory_excluded(self):
         (self.root/'.git').mkdir(); (self.root/'.git'/'config').write_text('private'); self.assertEqual(scan(self.root)['skipped_directories'],['.git'])
 
+
+class ProofGateApproveTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.store = Store(self.root)
+        self.store.init()
+        self.store.create("PR-1", "Proof gated task", "Proj", "Compute 2+2", "Passing proof ledger")
+        pfile = self.root / "prompt.txt"
+        pfile.write_text("Compute 2+2 cleanly.", encoding="utf-8")
+        self.store.prompt("PR-1", pfile.read_text(encoding="utf-8"), "researcher")
+        self.store.start("PR-1", "agent-a")
+        self.hid = self.store.handoff(
+            "PR-1",
+            {
+                "agent": "agent-a",
+                "status": "review",
+                "prompt_revision": 1,
+                "last_action": "computed result",
+                "remaining_work": "review",
+                "continuation_prompt": "verify",
+                "expected_deliverables": "result.txt",
+                "next_action": "verify",
+                "uncommitted_changes": "none",
+            },
+        )
+        self.store.review("PR-1", "agent-b", "pass", "verified", self.hid)
+        self.evidence = self.root / "result.txt"
+        self.evidence.write_text("4\n", encoding="utf-8")
+        self.ledger = self.root / "claims.json"
+        self.ledger.write_text(
+            json.dumps({"schema": 1, "claims": [{"id": "C1", "statement": "2+2=4", "evidence": ["result.txt"], "reviews": []}]}),
+            encoding="utf-8",
+        )
+
+    def _record_proof(self, kind: str, reviewer: str, decision: str) -> None:
+        from researchproof.cli import main as rp_main
+        rc = rp_main(["record", str(self.ledger), "C1", "--reviewer", reviewer, "--kind", kind, "--decision", decision, "--note", "checked"])
+        self.assertEqual(rc, 0)
+
+    def test_require_human_proof_without_ledger_rejected(self):
+        with self.assertRaises(ResearchError):
+            self.store.approve("PR-1", "pi", "ok", self.hid, require_human_proof=True)
+        self.assertEqual(self.store.resume("PR-1")["task"]["status"], "review")
+
+    def test_missing_unreviewed_stale_failing_and_ai_only_ledgers_fail_closed(self):
+        with self.assertRaises(ResearchError):
+            self.store.approve("PR-1", "pi", "ok", self.hid, proof_ledger=self.root / "missing.json")
+        # Unreviewed ledger fails closed
+        with self.assertRaises(ResearchError):
+            self.store.approve("PR-1", "pi", "ok", self.hid, proof_ledger=self.ledger)
+        # AI-only pass succeeds without require_human_proof? Wait: test require_human_proof rejects AI-only pass!
+        self._record_proof("ai", "agent-b", "pass")
+        with self.assertRaises(ResearchError):
+            self.store.approve("PR-1", "pi", "ok", self.hid, proof_ledger=self.ledger, require_human_proof=True)
+        self.assertEqual(self.store.resume("PR-1")["task"]["status"], "review")
+        # Stale evidence rejects
+        self._record_proof("human", "pi", "pass")
+        self.evidence.write_text("changed\n", encoding="utf-8")
+        with self.assertRaises(ResearchError):
+            self.store.approve("PR-1", "pi", "ok", self.hid, proof_ledger=self.ledger, require_human_proof=True)
+        self.assertEqual(self.store.resume("PR-1")["task"]["status"], "review")
+        # Restore evidence & record failing review -> rejects
+        self.evidence.write_text("4\n", encoding="utf-8")
+        self._record_proof("human", "pi", "fail")
+        with self.assertRaises(ResearchError):
+            self.store.approve("PR-1", "pi", "ok", self.hid, proof_ledger=self.ledger)
+        self.assertEqual(self.store.resume("PR-1")["task"]["status"], "review")
+
+    def test_cli_approve_with_passing_proof_ledger_and_event_detail(self):
+        self._record_proof("human", "pi", "pass")
+        rc = main([
+            "--root", str(self.root), "approve", "PR-1",
+            "--researcher", "pi", "--handoff-id", str(self.hid),
+            "--note", "Verified ledger and artifact",
+            "--proof-ledger", str(self.ledger), "--require-human-proof",
+        ])
+        self.assertEqual(rc, 0)
+        hist = self.store.history("PR-1")
+        self.assertEqual(hist["events"][-1]["action"], "approved")
+        self.assertEqual(hist["events"][-1]["detail"]["proof_ledger"], "claims.json")
+        self.assertTrue(hist["events"][-1]["detail"]["require_human_proof"])
+        self.assertEqual(self.store.resume("PR-1")["task"]["status"], "approved")
+
 if __name__=='__main__': unittest.main()

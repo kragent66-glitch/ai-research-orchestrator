@@ -23,9 +23,13 @@ from .runtime_state import (
     ensure_runtime_schema,
     get_provider_capacity,
     get_run_control,
+    list_active_reservations,
     list_decisions,
+    mark_quota_available,
     record_decision,
+    release_reservation,
     remove_dependency,
+    reserve_agent,
     runtime_tables_present,
     seed_default_agents,
     set_run_control,
@@ -130,6 +134,8 @@ def parser():
     c.add_argument("--researcher", required=True)
     c.add_argument("--note", required=True)
     c.add_argument("--handoff-id", type=int, required=True)
+    c.add_argument("--proof-ledger", type=Path, help="Optional ResearchProof ledger JSON that must pass audit")
+    c.add_argument("--require-human-proof", action="store_true", help="Require current-pass human review in the linked ResearchProof ledger")
 
     c = sub.add_parser("history")
     c.add_argument("id")
@@ -170,6 +176,29 @@ def parser():
     c.add_argument("--billing-mode", choices=("subscription_only", "paid_authorized"))
     c.add_argument("--max-additional-spend", type=float)
 
+    c = ags.add_parser("reserve", help="Manually reserve an agent or quota group so unattended runs skip it")
+    c.add_argument("target", help="Agent name or quota group to reserve")
+    c.add_argument("--quota-group", action="store_true", help="Reserve an entire quota group rather than one agent")
+    c.add_argument("--by", default="researcher")
+    c.add_argument("--reason", default="")
+    res_dur = c.add_mutually_exclusive_group()
+    res_dur.add_argument("--minutes", type=float, help="Automatically release reservation after N minutes")
+    res_dur.add_argument("--until", help="Timezone-aware ISO-8601 timestamp when reservation expires")
+    c.add_argument("--format", choices=("text", "json"), default="text")
+
+    c = ags.add_parser("release", help="Release active manual reservation(s)")
+    c.add_argument("target", nargs="?", help="Agent name or quota group to release")
+    c.add_argument("--id", dest="reservation_id", help="Specific reservation ID to release")
+    c.add_argument("--quota-group", action="store_true")
+    c.add_argument("--format", choices=("text", "json"), default="text")
+
+    c = ags.add_parser("reservations", help="List active manual reservations")
+    c.add_argument("--format", choices=("text", "json"), default="text")
+
+    c = ags.add_parser("capacity", help="Inspect or reset tracked provider quota/recovery states")
+    c.add_argument("--reset", help="Reset specified quota_group back to available")
+    c.add_argument("--format", choices=("text", "json"), default="text")
+
     c = sub.add_parser("queue", help="Inspect prioritized task queue, dependencies, and readiness")
     c.add_argument("--format", choices=("text", "json"), default="text")
 
@@ -190,6 +219,9 @@ def parser():
     c.add_argument("--isolation", choices=("worktree", "shared"), default="worktree")
     c.add_argument("--integration", choices=("branch-only", "fast-forward"), default="branch-only")
     c.add_argument("--no-independent-review", action="store_true")
+    c.add_argument("--conserve-math-capacity", action="store_true", help="Prefer agents without advanced math capability for routine non-math tasks")
+    c.add_argument("--max-prompt-chars", type=int, default=16000)
+    c.add_argument("--no-deterministic-prechecks", action="store_true", help="Disable zero-token ResearchProof failure pre-check before AI review")
     c.add_argument("--max-cycles", type=int)
     c.add_argument("--format", choices=("text", "json"), default="text")
 
@@ -315,8 +347,18 @@ def main(argv=None):
             s.review(args.id, args.reviewer, args.decision, args.note, args.handoff_id)
             print("Recorded review (not an automated verification)")
         elif args.command == "approve":
-            s.approve(args.id, args.researcher, args.note, args.handoff_id)
-            print("Recorded researcher approval")
+            s.approve(
+                args.id,
+                args.researcher,
+                args.note,
+                args.handoff_id,
+                proof_ledger=args.proof_ledger,
+                require_human_proof=args.require_human_proof,
+            )
+            if args.proof_ledger is not None:
+                print("Recorded researcher approval (proof ledger file-state fingerprints matched; not an automated mathematical proof)")
+            else:
+                print("Recorded researcher approval")
         elif args.command == "history":
             output(s.history(args.id))
         elif args.command == "status":
@@ -407,6 +449,52 @@ def main(argv=None):
                     max_additional_spend=args.max_additional_spend,
                 )
                 output(saved)
+            elif args.action == "reserve":
+                rec = reserve_agent(
+                    s,
+                    args.target,
+                    target_kind="quota_group" if args.quota_group else "agent",
+                    reserved_by=args.by,
+                    reason=args.reason,
+                    reserved_until=args.until,
+                    duration_minutes=args.minutes,
+                )
+                if args.format == "json":
+                    output(rec)
+                else:
+                    until_str = rec.get("reserved_until") or "indefinite"
+                    print(f"Reserved {rec['target_kind']} '{rec['target_name']}' (id={rec['id']}, until={until_str})")
+            elif args.action == "release":
+                count = release_reservation(
+                    s,
+                    reservation_id=args.reservation_id,
+                    target_name=args.target,
+                    target_kind="quota_group" if args.quota_group else ("agent" if args.target else None),
+                )
+                if args.format == "json":
+                    output({"released": count})
+                else:
+                    print(f"Released {count} reservation(s)")
+            elif args.action == "reservations":
+                rows = list_active_reservations(s)
+                if args.format == "json":
+                    output(rows)
+                else:
+                    for r in rows:
+                        print(f"{r['id']} {r['target_kind']}={r['target_name']} by={r['reserved_by']} until={r.get('reserved_until') or 'indefinite'} | {r.get('reason') or '-'}")
+                    if not rows:
+                        print("No active reservations")
+            elif args.action == "capacity":
+                if args.reset:
+                    mark_quota_available(s, args.reset)
+                cap = get_provider_capacity(s)
+                if args.format == "json":
+                    output(cap)
+                else:
+                    for qg, info in cap.items():
+                        print(f"{qg}: status={info['status']} until={info.get('unavailable_until') or '-'} recoveries={info.get('recovery_count', 0)}")
+                    if not cap:
+                        print("No provider capacity records")
         elif args.command == "queue":
             sched = AutonomousScheduler(s)
             dry = sched.dry_run()
@@ -435,6 +523,9 @@ def main(argv=None):
                 workspace_isolation=args.isolation,
                 integration_policy=args.integration,
                 require_independent_review=not args.no_independent_review,
+                max_prompt_chars=args.max_prompt_chars,
+                deterministic_prechecks=not args.no_deterministic_prechecks,
+                conserve_scarce_capabilities=args.conserve_math_capacity,
             )
             sched = AutonomousScheduler(s, pol)
             if args.dry_run:
@@ -455,7 +546,14 @@ def main(argv=None):
                 leases = [dict(r) for r in db.execute("SELECT task, attempt_id, pid, heartbeat_at, expires_at, branch FROM task_leases")]
             cap = get_provider_capacity(s)
             ctrl = get_run_control(s)
-            data = {"control": ctrl, "recent_runs": runs, "active_leases": leases, "provider_capacity": cap}
+            active_res = list_active_reservations(s)
+            data = {
+                "control": ctrl,
+                "recent_runs": runs,
+                "active_leases": leases,
+                "provider_capacity": cap,
+                "active_reservations": active_res,
+            }
             output(data)
         elif args.command == "pause":
             output(set_run_control(s, "paused", args.reason))

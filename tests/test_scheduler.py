@@ -24,11 +24,14 @@ from research_orchestrator.runtime_state import (
     get_provider_capacity,
     get_task_settings_map,
     iso_utc,
+    list_active_reservations,
     list_decisions,
     mark_quota_available,
     mark_quota_unavailable,
     record_attempt_start,
     recover_stale_state,
+    release_reservation,
+    reserve_agent,
     set_run_control,
 )
 from research_orchestrator.scheduler import AutonomousScheduler
@@ -996,6 +999,175 @@ class SchedulerScenarioTests(unittest.TestCase):
         stopper.join(timeout=2.0)
         self.assertTrue(cancelled_seen.is_set())
         self.assertEqual(rep["run_status"], "stopped")
+
+    def test_29_manual_agent_and_quota_group_reservations_cli_and_timed_resume(self):
+        root = Path(tempfile.mkdtemp(prefix="aro_t29_"))
+        _init_git_repo(root)
+        store = Store(root)
+        store.init()
+        configure_agent(store, "claude", enabled=True, quota_group="qg-claude", capabilities=["mathematical_analysis", "advanced_mathematical_reasoning", "verification", "supervision"])
+        configure_agent(store, "codex", enabled=True, quota_group="qg-codex", capabilities=["software_implementation", "mathematical_analysis", "verification", "supervision"])
+        _seed_task(store, "GEN-1", "General task")
+        configure_task(store, "GEN-1", task_type="mathematical_analysis")
+
+        # Indefinite manual reservation on claude routes task cleanly to codex without waiting.
+        r1 = reserve_agent(store, "claude", reserved_by="pi", reason="Interactive IDE session")
+        self.assertEqual(len(list_active_reservations(store)), 1)
+
+        seen_agents: list[str] = []
+
+        def ok_handler(agent_nm: str):
+            def _fn(r: AgentRunRequest) -> AgentRunResult:
+                seen_agents.append(agent_nm)
+                (r.cwd / f"{r.task_id}.txt").write_text("ok\n", encoding="utf-8")
+                return AgentRunResult(outcome=ExecutionOutcome.SUCCESS, exit_code=0, final_output="done")
+            return _fn
+
+        clock = SimulatedClock()
+        sched = AutonomousScheduler(
+            store,
+            ExecutionPolicy(require_independent_review=False, max_wait_cycles=3),
+            adapter_overrides={
+                "claude": SimulatedAdapter("claude", quota_group="qg-claude", handler=ok_handler("claude")),
+                "codex": SimulatedAdapter("codex", quota_group="qg-codex", handler=ok_handler("codex")),
+            },
+            clock=clock,
+            sleep_fn=clock.sleep,
+            install_signals=False,
+        )
+        rep = sched.run(max_cycles=10)
+        self.assertEqual(seen_agents, ["codex"])
+        self.assertEqual(len(rep["active_reservations"]), 1)
+        self.assertEqual(release_reservation(store, reservation_id=r1["id"]), 1)
+
+        # Now test timed reservation blocking an advanced math task -> waits and resumes on expiry!
+        _seed_task(store, "MATH-RES", "Math task needing claude")
+        configure_task(store, "MATH-RES", task_type="advanced_mathematical_reasoning", fallback_policy="wait_for_capable")
+        reserve_agent(store, "qg-claude", target_kind="quota_group", reserved_by="pi", reason="Workshop", duration_minutes=15, now_dt=clock.now)
+        math_seen: list[str] = []
+        sched2 = AutonomousScheduler(
+            store,
+            ExecutionPolicy(require_independent_review=False, max_wait_cycles=5),
+            adapter_overrides={
+                "claude": SimulatedAdapter("claude", quota_group="qg-claude", handler=lambda r: (math_seen.append("claude"), (r.cwd / "m.txt").write_text("ok\n", encoding="utf-8"), AgentRunResult(outcome=ExecutionOutcome.SUCCESS, exit_code=0, final_output="done"))[-1]),
+                "codex": SimulatedAdapter("codex", quota_group="qg-codex"),
+            },
+            clock=clock,
+            sleep_fn=clock.sleep,
+            install_signals=False,
+        )
+        rep2 = sched2.run(max_cycles=10)
+        self.assertEqual(math_seen, ["claude"])
+        self.assertTrue(any(s > 0 for s in clock.sleep_calls))
+        self.assertEqual(rep2["active_reservations"], [])
+
+        # CLI smoke check for agents reserve / reservations / release / capacity
+        self.assertEqual(cli_main(["--root", str(root), "agents", "reserve", "codex", "--minutes", "5", "--reason", "Local"]), 0)
+        self.assertEqual(cli_main(["--root", str(root), "agents", "reservations"]), 0)
+        self.assertEqual(cli_main(["--root", str(root), "agents", "release", "codex"]), 0)
+        self.assertEqual(cli_main(["--root", str(root), "agents", "capacity", "--reset", "qg-claude"]), 0)
+
+    def test_30_automatic_quota_and_auth_recovery_telemetry(self):
+        root = Path(tempfile.mkdtemp(prefix="aro_t30_"))
+        _init_git_repo(root)
+        store = Store(root)
+        store.init()
+        configure_agent(store, "claude", enabled=True, quota_group="qg-claude")
+        _seed_task(store, "REC-1", "Auth recovery task")
+        configure_task(store, "REC-1", preferred_agents=["claude"])
+
+        clock = SimulatedClock()
+        mark_quota_unavailable(store, "qg-claude", "Session expired", unavailable_until=None, error_class="auth_required", now_dt=clock.now)
+        # Preflight reports eligible=True -> scheduler recovers qg-claude automatically in _refresh_agent_pool!
+        sched = AutonomousScheduler(
+            store,
+            ExecutionPolicy(require_independent_review=False),
+            adapter_overrides={
+                "claude": SimulatedAdapter(
+                    "claude",
+                    quota_group="qg-claude",
+                    preflight_handler=lambda pol: BillingPreflightResult(
+                        eligible=True, billing_mode="subscription", confidence="high", reason="Re-authenticated"
+                    ),
+                    handler=lambda r: ((r.cwd / "rec.txt").write_text("ok\n", encoding="utf-8"), AgentRunResult(outcome=ExecutionOutcome.SUCCESS, exit_code=0, final_output="done"))[-1],
+                ),
+            },
+            clock=clock,
+            install_signals=False,
+        )
+        rep = sched.run(max_cycles=10)
+        self.assertIn("REC-1", rep["tasks_attempted"])
+        self.assertEqual(rep["quota_recoveries"]["total"], 1)
+        self.assertIsNotNone(rep["quota_recoveries"]["quota_groups"]["qg-claude"]["last_recovered_at"])
+
+    def test_31_token_efficient_conserve_math_session_resume_and_deterministic_precheck(self):
+        root = Path(tempfile.mkdtemp(prefix="aro_t31_"))
+        _init_git_repo(root)
+        store = Store(root)
+        store.init()
+        configure_agent(store, "claude", enabled=True, quota_group="qg-claude", capabilities=["mathematical_analysis", "advanced_mathematical_reasoning", "verification", "supervision"])
+        configure_agent(store, "codex", enabled=True, quota_group="qg-codex", capabilities=["software_implementation", "mathematical_analysis", "verification", "supervision"])
+
+        # 1. With conserve_scarce_capabilities=True and no preferred_agents, general math task routes to codex instead of claude!
+        _seed_task(store, "CON-1", "General numerical check", prompt_text="Run check. " + ("DETAILS " * 200))
+        configure_task(store, "CON-1", task_type="mathematical_analysis")
+
+        prompts_seen: list[str] = []
+        session_resumes: list[str | None] = []
+        rev_ai_calls = 0
+        calls_by_task: dict[str, int] = {}
+
+        def codex_impl(r: AgentRunRequest) -> AgentRunResult:
+            prompts_seen.append(r.prompt)
+            session_resumes.append(r.session_id)
+            calls_by_task[r.task_id] = calls_by_task.get(r.task_id, 0) + 1
+            if calls_by_task[r.task_id] == 1:
+                return AgentRunResult(
+                    outcome=ExecutionOutcome.SUCCESS, exit_code=0, session_id="sess-x-1",
+                    final_output='<<<ARO_CHECKPOINT_JSON>>>\n{"completed_actions": ["step1"], "remaining_work": ["step2"], "ready_for_review": false}\n<<<END_ARO_CHECKPOINT_JSON>>>',
+                    input_tokens=500, output_tokens=80,
+                )
+            (r.cwd / "out.csv").write_text("x\n1\n", encoding="utf-8")
+            (r.cwd / "claims.json").write_text(
+                json.dumps({
+                    "schema": 1,
+                    "claims": [{
+                        "id": "C1", "statement": "Bad evidence", "evidence": ["missing_file.csv"], "reviews": [],
+                    }],
+                }),
+                encoding="utf-8",
+            )
+            return AgentRunResult(
+                outcome=ExecutionOutcome.SUCCESS, exit_code=0, session_id="sess-x-1",
+                final_output="done", input_tokens=200, output_tokens=50,
+            )
+
+        def claude_rev(r: AgentRunRequest) -> AgentRunResult:
+            nonlocal rev_ai_calls
+            rev_ai_calls += 1
+            return AgentRunResult(outcome=ExecutionOutcome.SUCCESS, exit_code=0, final_output='<<<ARO_REVIEW_JSON>>>\n{"decision":"pass","note":"ok"}\n<<<END_ARO_REVIEW_JSON>>>')
+
+        sched = AutonomousScheduler(
+            store,
+            ExecutionPolicy(conserve_scarce_capabilities=True, deterministic_prechecks=True, max_review_cycles=1),
+            adapter_overrides={
+                "claude": SimulatedAdapter("claude", quota_group="qg-claude", handler=claude_rev),
+                "codex": SimulatedAdapter("codex", quota_group="qg-codex", handler=codex_impl),
+            },
+            clock=SimulatedClock(),
+            install_signals=False,
+        )
+        rep = sched.run(max_cycles=10)
+        # Codex handled implementation (conserving claude), second impl reused sess-x-1 with compact delta prompt!
+        self.assertEqual(session_resumes[:2], [None, "sess-x-1"])
+        self.assertIn("RESUME ACTIVE SESSION", prompts_seen[1])
+        self.assertLess(len(prompts_seen[1]), len(prompts_seen[0]))
+        # Missing evidence in claims.json triggered deterministic pre-check fail without invoking Claude reviewer!
+        self.assertEqual(rev_ai_calls, 0)
+        self.assertGreaterEqual(rep["token_efficiency"]["session_resumes_reused"], 1)
+        self.assertGreaterEqual(rep["token_efficiency"]["deterministic_precheck_short_circuits"], 1)
+        self.assertEqual(rep["token_efficiency"]["reported_input_tokens"], 900)
+        self.assertEqual(rep["token_efficiency"]["reported_output_tokens"], 180)
 
 
 if __name__ == "__main__":
