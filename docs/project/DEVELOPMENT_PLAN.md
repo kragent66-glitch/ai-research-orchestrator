@@ -13,7 +13,7 @@
 - **Milestone D (Unattended Execution & Verification):** Dependency DAG, priorities, crash/stale-lease recovery, machine-vs-AI checkpoints (`checkpoint.py`), cross-provider read-only verification loops with ResearchProof integration, and `overnight-report` (`reporting.py`).
 - **Milestone E (Parallel Execution & Isolation):** Git worktree isolation (`aro/<task_id>`), exclusive task leases & heartbeats, conflict escalation without silent overwrite (`isolation.py`).
 - **Milestone F (Synthetic Research Pilot):** Cross-border nursing workforce synthetic DAG pilot (`examples/nursing_pilot_demo.py`).
-- **Milestone G (Release Readiness):** 150+ simulated/unit/regression tests, bounded live `claude`+`codex` smoke test, independent technical/security review ([audit-v0.3-readiness.md](../audit-v0.3-readiness.md)), privacy scan, clean-room packaging, and `v0.1.0`/`v0.2.0` compatibility.
+- **Milestone G (Release Readiness & Reservations/Token Efficiency):** `172/172` simulated/unit/regression tests, bounded live `claude`+`codex` smoke test, independent technical/security review ([audit-v0.3-readiness.md](../audit-v0.3-readiness.md), [audit-v0.3-independent-codex.md](../audit-v0.3-independent-codex.md)), manual agent/quota-group reservations, automatic quota/auth recovery, compact session/rework prompts, optional `approve --proof-ledger` gate (Issue #8), privacy scan, clean-room packaging, and `v0.1.0`/`v0.2.0` compatibility.
 
-## Later (Proposed Post-v0.3)
-- Proof-gated `research approve --proof-ledger` (Issue #8), computational experiment manifests (Issue #9), LaTeX consistency checks, and opt-in `agy`/`gemini` runtime testing when installed locally.
+## Later / Contributor Track
+- Workspace diagnostics `research doctor` (Issue #7) and computational experiment manifests (Issue #9 / external PR #15): left to external contributors; LaTeX consistency checks and opt-in `agy`/`gemini` runtime testing when locally installed.

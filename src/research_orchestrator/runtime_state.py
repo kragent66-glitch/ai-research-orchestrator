@@ -166,6 +166,17 @@ CREATE TABLE IF NOT EXISTS run_controls(
     requested_at TEXT NOT NULL,
     reason TEXT NOT NULL DEFAULT ''
 );
+CREATE TABLE IF NOT EXISTS agent_reservations(
+    id TEXT PRIMARY KEY,
+    target_kind TEXT NOT NULL CHECK(target_kind IN ('agent', 'quota_group')),
+    target_name TEXT NOT NULL,
+    reserved_by TEXT NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    reserved_until TEXT,
+    active INTEGER NOT NULL DEFAULT 1,
+    created TEXT NOT NULL,
+    released_at TEXT
+);
 """
 
 
@@ -200,6 +211,20 @@ _TASK_SETTINGS_MIGRATIONS: tuple[tuple[str, str], ...] = (
 )
 
 
+_PROVIDER_CAPACITY_MIGRATIONS: tuple[tuple[str, str], ...] = (
+    ("last_recovered_at", "TEXT"),
+    ("recovery_count", "INTEGER NOT NULL DEFAULT 0"),
+)
+
+_EXECUTION_ATTEMPTS_MIGRATIONS: tuple[tuple[str, str], ...] = (
+    ("prompt_chars", "INTEGER NOT NULL DEFAULT 0"),
+    ("output_chars", "INTEGER NOT NULL DEFAULT 0"),
+    ("input_tokens", "INTEGER"),
+    ("output_tokens", "INTEGER"),
+    ("session_reused", "INTEGER NOT NULL DEFAULT 0"),
+)
+
+
 def _ensure_table_columns(db: sqlite3.Connection, table: str, migrations: tuple[tuple[str, str], ...]) -> None:
     existing = {row[1] for row in db.execute(f"PRAGMA table_info({table})").fetchall()}
     for col, col_def in migrations:
@@ -213,6 +238,8 @@ def ensure_runtime_schema(db: sqlite3.Connection) -> None:
         if stmt.strip():
             db.execute(stmt)
     _ensure_table_columns(db, "task_settings", _TASK_SETTINGS_MIGRATIONS)
+    _ensure_table_columns(db, "provider_capacity", _PROVIDER_CAPACITY_MIGRATIONS)
+    _ensure_table_columns(db, "execution_attempts", _EXECUTION_ATTEMPTS_MIGRATIONS)
     if not db.execute("SELECT 1 FROM run_controls WHERE id=1").fetchone():
         db.execute(
             "INSERT INTO run_controls(id, state, requested_at, reason) VALUES(1, 'running', ?, '')",
@@ -773,21 +800,28 @@ def mark_quota_available(
     ts = iso_utc(now_dt or utc_now_dt())
     with store.transaction() as db:
         ensure_runtime_schema(db)
+        existing = db.execute(
+            "SELECT updated, status, COALESCE(recovery_count, 0) AS recovery_count FROM provider_capacity WHERE quota_group=?",
+            (quota_group,),
+        ).fetchone()
         if not_updated_after is not None:
-            existing = db.execute("SELECT updated, status FROM provider_capacity WHERE quota_group=?", (quota_group,)).fetchone()
             if existing is not None and existing["status"] != "available" and existing["updated"] > timestamp(not_updated_after):
                 # Do not erase a newer cooldown recorded after this attempt began.
                 return
+        recovered = existing is not None and existing["status"] != "available"
+        new_recovery_count = (int(existing["recovery_count"]) + 1) if recovered else (int(existing["recovery_count"]) if existing else 0)
         db.execute(
             """INSERT INTO provider_capacity(
                 quota_group, status, reason, unavailable_until, consecutive_failures,
-                last_error_class, last_checked, updated
-            ) VALUES(?, 'available', '', NULL, 0, '', ?, ?)
+                last_error_class, last_checked, updated, last_recovered_at, recovery_count
+            ) VALUES(?, 'available', '', NULL, 0, '', ?, ?, ?, ?)
             ON CONFLICT(quota_group) DO UPDATE SET
                 status='available', reason='', unavailable_until=NULL,
                 consecutive_failures=0, last_error_class='',
-                last_checked=excluded.last_checked, updated=excluded.updated""",
-            (quota_group, ts, ts),
+                last_checked=excluded.last_checked, updated=excluded.updated,
+                last_recovered_at=COALESCE(excluded.last_recovered_at, provider_capacity.last_recovered_at),
+                recovery_count=excluded.recovery_count""",
+            (quota_group, ts, ts, ts if recovered else None, new_recovery_count),
         )
 
 
@@ -799,19 +833,139 @@ def get_provider_capacity(store: Store, *, now_dt: datetime | None = None) -> di
         out: dict[str, dict[str, Any]] = {}
         for r in rows:
             item = dict(r)
+            item["recovery_count"] = int(item.get("recovery_count") or 0)
+            item["recovered_just_now"] = False
             until = parse_iso(item["unavailable_until"])
             if item["status"] == "cooldown" and until is not None and until <= ref:
-                # Reset expired cooldowns lazily on read.
+                # Reset expired cooldowns lazily on read and record recovery telemetry.
                 ts = iso_utc(ref)
+                new_count = item["recovery_count"] + 1
                 db.execute(
-                    "UPDATE provider_capacity SET status='available', reason='', unavailable_until=NULL, last_checked=?, updated=? WHERE quota_group=?",
-                    (ts, ts, item["quota_group"]),
+                    "UPDATE provider_capacity SET status='available', reason='', unavailable_until=NULL, consecutive_failures=0, last_error_class='', last_recovered_at=?, recovery_count=?, last_checked=?, updated=? WHERE quota_group=?",
+                    (ts, new_count, ts, ts, item["quota_group"]),
                 )
                 item["status"] = "available"
                 item["reason"] = ""
                 item["unavailable_until"] = None
+                item["consecutive_failures"] = 0
+                item["last_error_class"] = ""
+                item["last_recovered_at"] = ts
+                item["recovery_count"] = new_count
+                item["last_checked"] = ts
+                item["updated"] = ts
+                item["recovered_just_now"] = True
             out[item["quota_group"]] = item
         return out
+
+
+def reserve_agent(
+    store: Store,
+    target_name: str,
+    *,
+    target_kind: str = "agent",
+    reserved_by: str = "researcher",
+    reason: str = "",
+    reserved_until: str | None = None,
+    duration_minutes: float | None = None,
+    now_dt: datetime | None = None,
+) -> dict[str, Any]:
+    """Reserve an agent or quota group manually so unattended runs leave capacity for human work."""
+    if target_kind not in ("agent", "quota_group"):
+        raise ResearchError("target_kind must be 'agent' or 'quota_group'")
+    clean_target = identity(target_name) if target_kind == "agent" else str(target_name).strip()
+    if not clean_target:
+        raise ResearchError("Reservation target name must be nonempty")
+    clean_by = str(reserved_by).strip()
+    if not clean_by:
+        raise ResearchError("reserved_by must be nonempty")
+    if reserved_until is not None and duration_minutes is not None:
+        raise ResearchError("Specify either reserved_until or duration_minutes, not both")
+    ref = now_dt or utc_now_dt()
+    until_iso: str | None = None
+    if duration_minutes is not None:
+        if float(duration_minutes) <= 0:
+            raise ResearchError("duration_minutes must be > 0")
+        until_iso = iso_utc(ref + timedelta(minutes=float(duration_minutes)))
+    elif reserved_until is not None:
+        until_iso = timestamp(reserved_until)
+        if until_iso is None:
+            raise ResearchError("reserved_until must be a valid timezone-aware ISO timestamp")
+    rid = uuid.uuid4().hex[:12]
+    created_ts = iso_utc(ref)
+    clean_reason = redact_sensitive(str(reason).strip())[:500]
+    with store.transaction() as db:
+        ensure_runtime_schema(db)
+        db.execute(
+            """INSERT INTO agent_reservations(
+                id, target_kind, target_name, reserved_by, reason, reserved_until, active, created, released_at
+            ) VALUES(?,?,?,?,?,?,1,?,NULL)""",
+            (rid, target_kind, clean_target, clean_by, clean_reason, until_iso, created_ts),
+        )
+        row = dict(db.execute("SELECT * FROM agent_reservations WHERE id=?", (rid,)).fetchone())
+    row["active"] = bool(row["active"])
+    return row
+
+
+def release_reservation(
+    store: Store,
+    *,
+    reservation_id: str | None = None,
+    target_name: str | None = None,
+    target_kind: str | None = None,
+    now_dt: datetime | None = None,
+) -> int:
+    """Release active reservation(s) by ID or target name/kind."""
+    if not reservation_id and not target_name:
+        raise ResearchError("Specify reservation_id or target_name to release")
+    ts = iso_utc(now_dt or utc_now_dt())
+    with store.transaction() as db:
+        ensure_runtime_schema(db)
+        if reservation_id:
+            cur = db.execute(
+                "UPDATE agent_reservations SET active=0, released_at=? WHERE id=? AND active=1",
+                (ts, str(reservation_id).strip()),
+            )
+            return cur.rowcount
+        assert target_name is not None
+        if target_kind == "agent":
+            names = [identity(target_name)]
+            cur = db.execute(
+                "UPDATE agent_reservations SET active=0, released_at=? WHERE target_kind='agent' AND target_name=? AND active=1",
+                (ts, names[0]),
+            )
+        elif target_kind == "quota_group":
+            cur = db.execute(
+                "UPDATE agent_reservations SET active=0, released_at=? WHERE target_kind='quota_group' AND target_name=? AND active=1",
+                (ts, str(target_name).strip()),
+            )
+        else:
+            raw_t = str(target_name).strip()
+            cur = db.execute(
+                "UPDATE agent_reservations SET active=0, released_at=? WHERE active=1 AND (target_name=? OR target_name=?)",
+                (ts, identity(raw_t), raw_t),
+            )
+        return cur.rowcount
+
+
+def list_active_reservations(store: Store, *, now_dt: datetime | None = None) -> list[dict[str, Any]]:
+    """Return active manual reservations after expiring any past their reserved_until timestamp."""
+    ref = now_dt or utc_now_dt()
+    ts = iso_utc(ref)
+    with store.transaction() as db:
+        ensure_runtime_schema(db)
+        rows = [dict(r) for r in db.execute("SELECT * FROM agent_reservations WHERE active=1 ORDER BY created, id").fetchall()]
+        active: list[dict[str, Any]] = []
+        for row in rows:
+            until = parse_iso(row.get("reserved_until"))
+            if until is not None and until <= ref:
+                db.execute(
+                    "UPDATE agent_reservations SET active=0, released_at=? WHERE id=?",
+                    (ts, row["id"]),
+                )
+                continue
+            row["active"] = True
+            active.append(row)
+        return active
 
 
 def set_run_control(store: Store, state: str, reason: str = "") -> dict[str, Any]:
@@ -930,6 +1084,8 @@ def record_attempt_start(
     worktree_path: str | None,
     billing_mode: str,
     log_path: str | None,
+    prompt_chars: int = 0,
+    session_reused: bool = False,
 ) -> None:
     with store.transaction() as db:
         ensure_runtime_schema(db)
@@ -938,9 +1094,14 @@ def record_attempt_start(
                 id, run_id, task, prompt_revision, role, agent, quota_group, session_id,
                 status, outcome, exit_code, started_at, ended_at, duration_seconds,
                 start_commit, end_commit, branch, worktree_path, billing_mode,
-                estimated_additional_spend, error_summary, log_path, review_handoff_id
-            ) VALUES(?,?,?,?,?,?,?,NULL,'running',NULL,NULL,?,NULL,0.0,?,NULL,?,?,?,0.0,'',?,NULL)""",
-            (attempt_id, run_id, tid, prompt_revision, role, agent, quota_group, now(), start_commit, branch, worktree_path, billing_mode, log_path),
+                estimated_additional_spend, error_summary, log_path, review_handoff_id,
+                prompt_chars, output_chars, input_tokens, output_tokens, session_reused
+            ) VALUES(?,?,?,?,?,?,?,NULL,'running',NULL,NULL,?,NULL,0.0,?,NULL,?,?,?,0.0,'',?,NULL,?,0,NULL,NULL,?)""",
+            (
+                attempt_id, run_id, tid, prompt_revision, role, agent, quota_group, now(),
+                start_commit, branch, worktree_path, billing_mode, log_path,
+                int(prompt_chars), 1 if session_reused else 0,
+            ),
         )
 
 
@@ -957,6 +1118,9 @@ def record_attempt_finish(
     estimated_additional_spend: float = 0.0,
     error_summary: str = "",
     review_handoff_id: int | None = None,
+    output_chars: int = 0,
+    input_tokens: int | None = None,
+    output_tokens: int | None = None,
 ) -> None:
     with store.transaction() as db:
         ensure_runtime_schema(db)
@@ -964,7 +1128,7 @@ def record_attempt_finish(
             """UPDATE execution_attempts SET
                 status=?, outcome=?, exit_code=?, ended_at=?, duration_seconds=?,
                 session_id=COALESCE(?, session_id), end_commit=?, estimated_additional_spend=?,
-                error_summary=?, review_handoff_id=?
+                error_summary=?, review_handoff_id=?, output_chars=?, input_tokens=?, output_tokens=?
                WHERE id=?""",
             (
                 status,
@@ -977,6 +1141,9 @@ def record_attempt_finish(
                 float(estimated_additional_spend),
                 redact_sensitive(error_summary)[:500],
                 review_handoff_id,
+                int(output_chars),
+                int(input_tokens) if input_tokens is not None else None,
+                int(output_tokens) if output_tokens is not None else None,
                 attempt_id,
             ),
         )

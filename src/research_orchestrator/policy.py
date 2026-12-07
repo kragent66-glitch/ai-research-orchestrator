@@ -125,6 +125,9 @@ class ExecutionPolicy:
     backoff_base_seconds: int = 300
     backoff_max_seconds: int = 3600
     max_wait_cycles: int = 24
+    max_prompt_chars: int = 16000
+    deterministic_prechecks: bool = True
+    conserve_scarce_capabilities: bool = False
     allowed_workspace_roots: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
@@ -156,6 +159,8 @@ class ExecutionPolicy:
             raise ResearchError(f"Unsupported integration_policy: {self.integration_policy}")
         if self.backoff_base_seconds < 1 or self.backoff_max_seconds < self.backoff_base_seconds:
             raise ResearchError("Invalid backoff bounds")
+        if self.max_prompt_chars < 1000:
+            raise ResearchError("max_prompt_chars must be at least 1000")
 
     def to_dict(self) -> dict[str, object]:
         data = asdict(self)
@@ -187,6 +192,9 @@ class ExecutionPolicy:
             backoff_base_seconds=int(raw.get("backoff_base_seconds", 300)),
             backoff_max_seconds=int(raw.get("backoff_max_seconds", 3600)),
             max_wait_cycles=int(raw.get("max_wait_cycles", 24)),
+            max_prompt_chars=int(raw.get("max_prompt_chars", 16000)),
+            deterministic_prechecks=bool(raw.get("deterministic_prechecks", True)),
+            conserve_scarce_capabilities=bool(raw.get("conserve_scarce_capabilities", False)),
             allowed_workspace_roots=tuple(str(x) for x in roots),
         )
 

@@ -18,11 +18,19 @@ from research_orchestrator.adapters import (
     ExecutionOutcome,
     GeminiCLIAdapter,
     _extract_reset_at_from_events,
+    _extract_usage_from_events,
     classify_output,
     parse_reset_time,
     run_streaming_subprocess,
 )
-from research_orchestrator.checkpoint import parse_and_validate_ai_checkpoint, parse_review_verdict
+from research_orchestrator.checkpoint import (
+    build_continuation_prompt,
+    compact_machine_evidence,
+    compact_text,
+    parse_and_validate_ai_checkpoint,
+    parse_review_verdict,
+    strip_rework_history,
+)
 from research_orchestrator.policy import ExecutionPolicy, detect_conflicting_env, redact_sensitive
 from research_orchestrator.store import ResearchError
 from research_orchestrator.supervision import build_supervision_prompt, is_human_only_escalation, parse_supervisor_decision
@@ -302,6 +310,53 @@ class CheckpointAndReviewParsingTests(unittest.TestCase):
             allowed_outcomes=("queue_rework", "escalate_human"),
         )
         self.assertIn("AI SUPERVISOR DECISION REQUEST", prompt)
+
+    def test_usage_token_extraction_and_token_efficient_prompt_compaction(self):
+        self.assertEqual(_extract_usage_from_events([{"type": "init"}]), (None, None))
+        in_c, out_c = _extract_usage_from_events([
+            {"type": "assistant", "message": {"usage": {"input_tokens": 120, "output_tokens": 30}}},
+            {"type": "result", "usage": {"input_tokens": 450, "output_tokens": 85}},
+        ])
+        self.assertEqual((in_c, out_c), (450, 85))
+        in_x, out_x = _extract_usage_from_events([
+            {"type": "turn.completed", "usage": {"input_tokens": 310, "output_tokens": 42}},
+        ])
+        self.assertEqual((in_x, out_x), (310, 42))
+
+        long_txt = ("HEADER " * 50) + ("MIDDLE " * 500) + ("FOOTER " * 50)
+        compacted = compact_text(long_txt, 1000)
+        self.assertLessEqual(len(compacted), 1000)
+        self.assertIn("truncated", compacted)
+
+        big_me = compact_machine_evidence({
+            "all_changed_files": [f"file_{i}.py" for i in range(60)],
+            "file_hashes": {f"file_{i}.py": "abc" * 20 for i in range(60)},
+        })
+        self.assertEqual(len(big_me["all_changed_files"]), 31)
+        self.assertEqual(big_me["file_hashes_count"], 60)
+        self.assertNotIn("file_hashes", big_me)
+
+        stacked = "Original spec body.\n\n[Rework cycle 1/2 triggered by independent verifier codex]:\nFix bug"
+        self.assertEqual(strip_rework_history(stacked), "Original spec body.")
+
+        full_prompt = build_continuation_prompt(
+            task={"id": "T1", "title": "Title", "revision": 1, "objective": "Obj", "acceptance": "Acc"},
+            prompt_body="VERY LONG SPECIFICATION " * 100,
+            last_handoff=None,
+            last_checkpoint={"machine_evidence": big_me, "ai_report": {"completed_actions": ["a"]}},
+            reviews=[],
+            compact_session_resume=False,
+        )
+        delta_prompt = build_continuation_prompt(
+            task={"id": "T1", "title": "Title", "revision": 1, "objective": "Obj", "acceptance": "Acc"},
+            prompt_body="VERY LONG SPECIFICATION " * 100,
+            last_handoff=None,
+            last_checkpoint={"machine_evidence": big_me, "ai_report": {"completed_actions": ["a"]}},
+            reviews=[],
+            compact_session_resume=True,
+        )
+        self.assertIn("RESUME ACTIVE SESSION", delta_prompt)
+        self.assertLess(len(delta_prompt), len(full_prompt))
 
 
 if __name__ == "__main__":

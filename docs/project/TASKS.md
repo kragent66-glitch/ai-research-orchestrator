@@ -17,7 +17,16 @@
 - [x] Strict minimum capability requirements across `implement`, `review`, and `supervise`, `fallback_policy`, and math waiting/resumption across windows & restarts.
 - [x] Explicit three-state delegated acceptance (`ai_reviewed`, `delegated_accepted`, `human_approved`), bounded AI supervisor (`supervision.py`), and `decisions` registry + CLI (`research decisions list|record`).
 - [x] Local Gemini & Antigravity CLI/billing verification (kept disabled by default; documented in `docs/provider-compatibility.md`).
-- [x] Independent read-only OpenAI Codex technical audit (`docs/audit-v0.3-independent-codex.md`) with all 11 findings remediated and tested.
+- [x] Independent read-only OpenAI Codex technical audit (`docs/audit-v0.3-independent-codex.md`) with all 11 findings remediated and tested (merged in PR #14 `b4963c9`).
+
+## Completed (`0.3.0.dev0` Reservations, Quota Recovery, Token Efficiency & Issue #8)
+- [x] Manual agent & quota-group reservations (`agent_reservations` table, `research agents reserve|release|reservations`, timed waiting & auto-expiry).
+- [x] Automatic quota/auth recovery (`auth_required` zero-token preflight recovery, `recovery_count`, `last_recovered_at`, `agents capacity --reset`).
+- [x] Token-efficient orchestration (compact session resume delta prompts, O(1) rework history stripping, bounded `machine_evidence`, `--conserve-math-capacity`, deterministic zero-token ResearchProof failure precheck, reported token telemetry).
+- [x] Optional `--proof-ledger` / `--require-human-proof` gate on `research approve` (Issue #8).
+
+## Left to Contributors / External PRs
+- [ ] Issue #7 (`research doctor`) and Issue #9 / PR #15 (reproducible computational experiment example): intentionally left to external contributors per maintainer instruction.
 
 ## Pending Owner Actions (Publication Boundaries Preserved)
 - [ ] (`v0.3.0` release): Not requested yet; review `0.3.0.dev0` before tagging or publishing any `0.3.x` release to PyPI.

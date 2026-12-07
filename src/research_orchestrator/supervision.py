@@ -5,6 +5,7 @@ import json
 import re
 from typing import Any, Iterable
 
+from .checkpoint import compact_machine_evidence, compact_text
 from .policy import redact_sensitive
 
 
@@ -37,20 +38,22 @@ def build_supervision_prompt(
     machine_evidence: dict[str, Any],
     allowed_outcomes: Iterable[str],
     proof_note: str | None = None,
+    max_prompt_chars: int = 14000,
 ) -> str:
     """Assemble a read-only supervision brief for routine triage or delegated acceptance."""
     outcomes_str = "|".join(allowed_outcomes)
+    me_compact = compact_machine_evidence(machine_evidence)
     sections = [
         f"AI SUPERVISOR DECISION REQUEST — Trigger: {trigger} | Task: {task['id']} (Revision {task['revision']})",
         f"Objective:\n{task['objective']}",
         f"Acceptance Criteria:\n{task['acceptance']}",
-        f"Specification / Prompt:\n{prompt_body}",
-        "Machine-Observed Evidence (authoritative local workspace state):\n" + json.dumps(machine_evidence, ensure_ascii=False, indent=2),
+        f"Specification / Prompt:\n{compact_text(prompt_body, max(1000, int(max_prompt_chars * 0.4)))}",
+        "Machine-Observed Evidence (authoritative local workspace state):\n" + json.dumps(me_compact, ensure_ascii=False, indent=2),
     ]
     if handoff:
-        sections.append("Latest Handoff:\n" + json.dumps(handoff["body"], ensure_ascii=False, indent=2))
+        sections.append("Latest Handoff:\n" + compact_text(json.dumps(handoff["body"], ensure_ascii=False, indent=2), 1600))
     if reviews:
-        rev_lines = [f"- [{r['decision']}] by {r['reviewer']}: {r['note']}" for r in reviews]
+        rev_lines = [f"- [{r['decision']}] by {r['reviewer']}: {compact_text(r['note'], 400)}" for r in reviews]
         sections.append("Recorded Independent Reviews:\n" + "\n".join(rev_lines))
     if proof_note:
         sections.append(f"ResearchProof Ledger Audit:\n{proof_note}")
@@ -64,7 +67,7 @@ def build_supervision_prompt(
         f'{{"outcome": "{outcomes_str}", "rationale": "concise evidence-backed reasoning"}}\n'
         "<<<END_ARO_SUPERVISION_JSON>>>"
     )
-    return "\n\n".join(sections)
+    return compact_text("\n\n".join(sections), max_prompt_chars)
 
 
 def parse_supervisor_decision(

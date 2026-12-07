@@ -10,6 +10,7 @@ from .runtime_state import (
     ensure_runtime_schema,
     get_provider_capacity,
     get_task_settings_map,
+    list_active_reservations,
     list_decisions,
     runtime_tables_present,
 )
@@ -59,6 +60,7 @@ def overnight_report(
 
     settings_map = get_task_settings_map(store)
     capacity = get_provider_capacity(store, now_dt=now_dt)
+    active_reservations = list_active_reservations(store, now_dt=now_dt)
 
     attempted_ids = sorted({a["task"] for a in attempts})
     time_per_agent: dict[str, float] = {}
@@ -71,6 +73,14 @@ def overnight_report(
     conflicts: list[dict[str, Any]] = []
     total_additional_spend = 0.0
     billing_uncertainties: list[str] = []
+    prompt_chars_total = 0
+    output_chars_total = 0
+    in_tok_total = 0
+    out_tok_total = 0
+    saw_in_tok = False
+    saw_out_tok = False
+    session_resumes_reused = 0
+    det_short_circuits = 0
 
     last_agent_by_task: dict[str, str] = {}
     attempt_ids_in_run = {a["id"] for a in attempts}
@@ -79,6 +89,18 @@ def overnight_report(
         ag = a["agent"]
         time_per_agent[ag] = round(time_per_agent.get(ag, 0.0) + float(a.get("duration_seconds") or 0.0), 3)
         total_additional_spend += float(a.get("estimated_additional_spend") or 0.0)
+        prompt_chars_total += int(a.get("prompt_chars") or 0)
+        output_chars_total += int(a.get("output_chars") or 0)
+        if a.get("input_tokens") is not None:
+            in_tok_total += int(a["input_tokens"])
+            saw_in_tok = True
+        if a.get("output_tokens") is not None:
+            out_tok_total += int(a["output_tokens"])
+            saw_out_tok = True
+        if a.get("session_reused"):
+            session_resumes_reused += 1
+        if a.get("outcome") == "deterministic_precheck_fail":
+            det_short_circuits += 1
         if a.get("branch"):
             branches.add(a["branch"])
         if a.get("end_commit"):
@@ -183,6 +205,13 @@ def overnight_report(
     if not next_actions:
         next_actions.append("Inspect `research status` and queue additional tasks if needed.")
 
+    recovered_groups = {
+        qg: {"recovery_count": int(info.get("recovery_count") or 0), "last_recovered_at": info.get("last_recovered_at")}
+        for qg, info in sorted(capacity.items())
+        if int(info.get("recovery_count") or 0) > 0
+    }
+    quota_recoveries_total = sum(v["recovery_count"] for v in recovered_groups.values())
+
     ws_status = inspect_workspace(store.root)
     return {
         "run_id": run_id,
@@ -196,6 +225,16 @@ def overnight_report(
         "tasks_awaiting_review": sorted(awaiting_review),
         "tasks_requiring_human_decision": needing_human,
         "autonomous_decisions": run_decisions,
+        "active_reservations": active_reservations,
+        "quota_recoveries": {"total": quota_recoveries_total, "quota_groups": recovered_groups},
+        "token_efficiency": {
+            "prompt_chars_total": prompt_chars_total,
+            "output_chars_total": output_chars_total,
+            "reported_input_tokens": in_tok_total if saw_in_tok else None,
+            "reported_output_tokens": out_tok_total if saw_out_tok else None,
+            "session_resumes_reused": session_resumes_reused,
+            "deterministic_precheck_short_circuits": det_short_circuits,
+        },
         "time_spent_seconds_per_agent": time_per_agent,
         "agent_switches": agent_switches,
         "usage_limit_interruptions": usage_limit_interruptions,
@@ -216,12 +255,20 @@ def overnight_report(
 
 
 def format_overnight_report(report: dict[str, Any]) -> str:
+    te = report.get("token_efficiency", {})
+    tok_note = (
+        f"in={te['reported_input_tokens']}/out={te['reported_output_tokens']}"
+        if te.get("reported_input_tokens") is not None or te.get("reported_output_tokens") is not None
+        else "unreported"
+    )
     lines = [
         f"Overnight Execution Report (run_id: {report.get('run_id') or 'none'})",
         f"- Attempted tasks ({len(report['tasks_attempted'])}): {', '.join(report['tasks_attempted']) or 'none'}",
         f"- AI-reviewed ({len(report.get('tasks_ai_reviewed', []))}): {', '.join(report.get('tasks_ai_reviewed', [])) or 'none'} | Delegated-accepted ({len(report.get('tasks_delegated_accepted', []))}): {', '.join(report.get('tasks_delegated_accepted', [])) or 'none'} | Human-approved ({len(report.get('tasks_human_approved', []))}): {', '.join(report.get('tasks_human_approved', [])) or 'none'}",
         f"- Awaiting review ({len(report['tasks_awaiting_review'])}): {', '.join(report['tasks_awaiting_review']) or 'none'}",
         f"- Autonomous decisions ({len(report.get('autonomous_decisions', []))}) | Needs human decision ({len(report['tasks_requiring_human_decision'])})",
+        f"- Reservations ({len(report.get('active_reservations', []))}) | Quota recoveries: {report.get('quota_recoveries', {}).get('total', 0)}",
+        f"- Token efficiency: prompt_chars={te.get('prompt_chars_total', 0)}, output_chars={te.get('output_chars_total', 0)}, session_resumes={te.get('session_resumes_reused', 0)}, precheck_skips={te.get('deterministic_precheck_short_circuits', 0)}, tokens={tok_note}",
         f"- Time per agent (s): {json.dumps(report['time_spent_seconds_per_agent'])}",
         f"- Agent switches: {len(report['agent_switches'])} | Usage-limit interruptions: {len(report['usage_limit_interruptions'])}",
         f"- Failed attempts: {len(report['failed_attempts'])} | Recovery actions: {len(report['recovery_actions'])}",

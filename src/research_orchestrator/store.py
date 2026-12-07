@@ -320,17 +320,47 @@ class Store:
                           (t["id"],t["revision"],t["handoff_id"]))
         return list({identity(r["reviewer"]):dict(r) for r in rows}.values())
 
-    def approve(self,tid,researcher,note,handoff_id):
-        researcher, note = nonempty(researcher,"researcher"),nonempty(note,"note")
+    def approve(self, tid, researcher, note, handoff_id, *, proof_ledger=None, require_human_proof=False):
+        researcher, note = nonempty(researcher, "researcher"), nonempty(note, "note")
+        if require_human_proof and proof_ledger is None:
+            raise ResearchError("--require-human-proof requires --proof-ledger")
+        proof_detail = None
         with self.transaction() as db:
-            t = self.get(db,tid)
+            t = self.get(db, tid)
             if t["status"] != "review" or t["handoff_id"] != handoff_id:
                 raise ResearchError("Approval must target the current review handoff")
-            reviews = self.current_reviews(db,t)
+            reviews = self.current_reviews(db, t)
             if not reviews or any(r["decision"] != "pass" for r in reviews):
                 raise ResearchError("Approval requires at least one current pass and no current fail/inconclusive")
-            db.execute("UPDATE tasks SET status='approved',updated=? WHERE id=?",(now(),tid))
-            self.event(db,tid,"approved",{"researcher":researcher,"note":note,"handoff_id":handoff_id})
+            if proof_ledger is not None:
+                from researchproof.cli import LedgerError, audit as proof_audit, load as proof_load
+
+                ledger_path = Path(proof_ledger)
+                try:
+                    data = proof_load(ledger_path)
+                    report = proof_audit(ledger_path, data, require_human=bool(require_human_proof))
+                except (LedgerError, OSError, json.JSONDecodeError) as exc:
+                    raise ResearchError(f"Proof ledger verification failed: {exc}") from exc
+                claims = report.get("claims") or []
+                if not claims:
+                    raise ResearchError("Proof ledger contains no claims to verify")
+                if not report.get("all_current_pass"):
+                    bad = [
+                        f"{cl.get('id', '?')}:{cl.get('status', 'unknown')}"
+                        for cl in claims
+                        if cl.get("status") != "current-pass"
+                    ]
+                    raise ResearchError("Proof ledger gate failed; non-passing claims: " + ", ".join(bad[:10]))
+                proof_detail = {
+                    "proof_ledger": ledger_path.name,
+                    "require_human_proof": bool(require_human_proof),
+                    "proof_claims_checked": len(claims),
+                }
+            db.execute("UPDATE tasks SET status='approved',updated=? WHERE id=?", (now(), tid))
+            detail = {"researcher": researcher, "note": note, "handoff_id": handoff_id}
+            if proof_detail:
+                detail.update(proof_detail)
+            self.event(db, tid, "approved", detail)
 
     def resume(self,tid):
         with self.transaction() as db:

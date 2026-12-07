@@ -62,6 +62,61 @@ def parse_and_validate_ai_checkpoint(raw_output: str) -> tuple[bool, dict[str, A
     return True, clean, ""
 
 
+REWORK_MARKER_RE = re.compile(
+    r"\n*\[(?:Rework cycle \d+/\d+ triggered by independent verifier [^\]]+|AI Supervisor rework decision \(\d+/\d+\) by [^\]]+)\]:[\s\S]*$",
+)
+
+
+def compact_text(text: str, max_chars: int) -> str:
+    """Trim overlong text while preserving head instructions and tail conclusions."""
+    raw = str(text or "")
+    if max_chars <= 0 or len(raw) <= max_chars:
+        return raw
+    omitted = len(raw) - max_chars
+    head = max(200, int(max_chars * 0.65))
+    tail = max(120, max_chars - head - 80)
+    if head + tail >= len(raw):
+        return raw[:max_chars]
+    return (
+        raw[:head].rstrip()
+        + f"\n\n[... truncated {omitted} chars for token efficiency ...]\n\n"
+        + raw[-tail:].lstrip()
+    )
+
+
+def strip_rework_history(prompt_body: str) -> str:
+    """Remove appended prior rework sections so rework prompts remain O(1) across cycles."""
+    return REWORK_MARKER_RE.sub("", str(prompt_body or "")).rstrip()
+
+
+def compact_machine_evidence(
+    evidence: dict[str, Any] | None,
+    *,
+    max_files: int = 30,
+    max_chars: int = 2500,
+) -> dict[str, Any]:
+    """Summarize machine-observed workspace state concisely to avoid token bloat."""
+    if not isinstance(evidence, dict):
+        return {}
+    compacted: dict[str, Any] = {}
+    for k, v in evidence.items():
+        if k == "file_hashes" and isinstance(v, dict) and len(v) > max_files:
+            compacted["file_hashes_count"] = len(v)
+            continue
+        if isinstance(v, list) and len(v) > max_files:
+            compacted[k] = [*v[:max_files], f"... (+{len(v) - max_files} more)"]
+        else:
+            compacted[k] = v
+    dumped = json.dumps(compacted, ensure_ascii=False, indent=2)
+    if len(dumped) > max_chars and "file_hashes" in compacted:
+        compacted.pop("file_hashes", None)
+        compacted["file_hashes_omitted"] = True
+        dumped = json.dumps(compacted, ensure_ascii=False, indent=2)
+    if len(dumped) > max_chars:
+        return {"summary": compact_text(dumped, max_chars)}
+    return compacted
+
+
 def build_continuation_prompt(
     *,
     task: dict[str, Any],
@@ -69,36 +124,44 @@ def build_continuation_prompt(
     last_handoff: dict[str, Any] | None,
     last_checkpoint: dict[str, Any] | None,
     reviews: list[dict[str, Any]],
+    compact_session_resume: bool = False,
+    max_prompt_chars: int = 16000,
 ) -> str:
     """Assemble deterministic prompt context distinguishing machine evidence vs AI reports."""
-    sections = [
-        f"Task ID: {task['id']} | Title: {task['title']} | Prompt Revision: {task['revision']}",
-        f"Objective:\n{task['objective']}",
-        f"Acceptance Criteria:\n{task['acceptance']}",
-        f"Current Authoritative Prompt (Revision {task['revision']}):\n{prompt_body}",
-    ]
+    if compact_session_resume:
+        sections = [
+            f"RESUME ACTIVE SESSION — Task: {task['id']} (Revision {task['revision']}) | Title: {task['title']}",
+            f"Objective Summary: {compact_text(task['objective'], 400)}",
+        ]
+    else:
+        sections = [
+            f"Task ID: {task['id']} | Title: {task['title']} | Prompt Revision: {task['revision']}",
+            f"Objective:\n{task['objective']}",
+            f"Acceptance Criteria:\n{task['acceptance']}",
+            f"Current Authoritative Prompt (Revision {task['revision']}):\n{prompt_body}",
+        ]
     if last_handoff:
         hb = last_handoff["body"]
         sections.append(
             "Latest Recorded Handoff (inspect workspace artifacts before trusting):\n"
-            f"- Last action: {hb.get('last_action')}\n"
-            f"- Remaining work: {hb.get('remaining_work')}\n"
-            f"- Next action: {hb.get('next_action')}"
+            f"- Last action: {compact_text(str(hb.get('last_action') or ''), 300)}\n"
+            f"- Remaining work: {compact_text(str(hb.get('remaining_work') or ''), 400)}\n"
+            f"- Next action: {compact_text(str(hb.get('next_action') or ''), 300)}"
         )
     if last_checkpoint:
-        me = last_checkpoint.get("machine_evidence", {})
+        me = compact_machine_evidence(last_checkpoint.get("machine_evidence", {}))
         ai = last_checkpoint.get("ai_report", {})
         sections.append(
             "Latest Valid Checkpoint — Machine-Observed Workspace Evidence (verified by scheduler):\n"
             + json.dumps(me, ensure_ascii=False, indent=2)
         )
-        if ai:
+        if ai and not compact_session_resume:
             sections.append(
                 "Latest Valid Checkpoint — AI-Reported Summary (UNVERIFIED claim, re-check against files/tests):\n"
-                + json.dumps(ai, ensure_ascii=False, indent=2)
+                + compact_text(json.dumps(ai, ensure_ascii=False, indent=2), 1500)
             )
     if reviews:
-        rev_lines = [f"- [{r['decision']}] by {r['reviewer']}: {r['note']}" for r in reviews]
+        rev_lines = [f"- [{r['decision']}] by {r['reviewer']}: {compact_text(r['note'], 400)}" for r in reviews]
         sections.append("Prior Review Feedback to Address:\n" + "\n".join(rev_lines))
 
     sections.append(
@@ -110,7 +173,7 @@ def build_continuation_prompt(
         '{"completed_actions": [...], "remaining_work": [...], "tests_reported": "...", "ready_for_review": true}\n'
         "<<<END_ARO_CHECKPOINT_JSON>>>"
     )
-    return "\n\n".join(sections)
+    return compact_text("\n\n".join(sections), max_prompt_chars)
 
 
 def build_verification_prompt(
@@ -120,15 +183,17 @@ def build_verification_prompt(
     handoff: dict[str, Any],
     machine_evidence: dict[str, Any],
     proof_note: str | None = None,
+    max_prompt_chars: int = 16000,
 ) -> str:
     """Assemble strict read-only independent verification prompt."""
+    me_compact = compact_machine_evidence(machine_evidence)
     sections = [
         f"INDEPENDENT VERIFICATION ASSIGNMENT — Task: {task['id']} (Revision {task['revision']})",
         f"Original Objective:\n{task['objective']}",
         f"Acceptance Criteria:\n{task['acceptance']}",
-        f"Specification / Prompt:\n{prompt_body}",
-        "Implementation Handoff Summary:\n" + json.dumps(handoff["body"], ensure_ascii=False, indent=2),
-        "Machine-Observed Workspace & Artifact Evidence:\n" + json.dumps(machine_evidence, ensure_ascii=False, indent=2),
+        f"Specification / Prompt:\n{compact_text(prompt_body, max(1200, int(max_prompt_chars * 0.45)))}",
+        "Implementation Handoff Summary:\n" + compact_text(json.dumps(handoff["body"], ensure_ascii=False, indent=2), 1800),
+        "Machine-Observed Workspace & Artifact Evidence:\n" + json.dumps(me_compact, ensure_ascii=False, indent=2),
     ]
     if proof_note:
         sections.append(f"ResearchProof Ledger Check:\n{proof_note}")
@@ -143,7 +208,7 @@ def build_verification_prompt(
         '{"decision": "pass|fail|inconclusive", "note": "concise evidence-backed justification"}\n'
         "<<<END_ARO_REVIEW_JSON>>>"
     )
-    return "\n\n".join(sections)
+    return compact_text("\n\n".join(sections), max_prompt_chars)
 
 
 REVIEW_BLOCK_RE = re.compile(
