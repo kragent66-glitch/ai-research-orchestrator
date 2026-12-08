@@ -1,0 +1,36 @@
+{
+  "repository": "example-org/academic-work-dashboard",
+  "allowed_repositories": [
+    "example-org/academic-work-dashboard"
+  ],
+  "allow_public": false,
+  "export_level": "opaque_aliases",
+  "sync_mode": "manual",
+  "field_ownership": {
+    "priority": "github",
+    "due": "github",
+    "status": "orchestrator",
+    "ai_execution_status": "orchestrator",
+    "verification_status": "orchestrator",
+    "lifecycle_phase": "orchestrator",
+    "editorial_status": "orchestrator",
+    "human_decision_required": "orchestrator",
+    "usage_metrics": "orchestrator"
+  },
+  "research_scope": {
+    "required_labels": ["research"],
+    "excluded_labels": ["teaching", "grants", "service", "admin", "administrative", "conference"],
+    "allowed_categories": ["research"],
+    "excluded_categories": ["teaching", "grants", "service", "admin", "administrative", "conference"]
+  },
+  "import_authorized": false,
+  "task_bindings": [
+    {
+      "project_id": "paper-alpha",
+      "task_id": "T-1",
+      "alias": "0123456789abcdef0123456789abcdef",
+      "authorize_title": false,
+      "deliverable_urls": []
+    }
+  ]
+}
