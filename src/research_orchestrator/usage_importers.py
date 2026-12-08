@@ -222,8 +222,12 @@ def import_claude_code_usage(
                     continue
 
                 sid = str(obj.get("sessionId") or fpath.stem)
-                req_id = str(obj.get("requestId") or msg.get("id") or obj.get("uuid") or f"line-{line_no}")
-                dkey = f"ext:claude_code:{sid}:{req_id}"
+                global_req_id = obj.get("requestId") or msg.get("id")
+                if global_req_id:
+                    dkey = f"ext:claude_code:req:{str(global_req_id).strip()}"
+                else:
+                    fallback_id = str(obj.get("uuid") or f"line-{line_no}")
+                    dkey = f"ext:claude_code:{sid}:{fallback_id}"
                 has_cache = cache_create is not None or cache_read is not None
                 cached_in = ((cache_create or 0) + (cache_read or 0)) if has_cache else None
                 has_in = in_base is not None or has_cache

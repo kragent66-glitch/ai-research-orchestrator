@@ -7,12 +7,13 @@ token counts.
 from __future__ import annotations
 
 import csv
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, tzinfo
 import html
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 from pathlib import Path
 from typing import Any, Mapping
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .policy import CAPABILITY_ADVANCED_MATH, redact_sensitive
 from .runtime_state import (
@@ -43,26 +44,38 @@ DIFFICULTY_CAVEAT = (
 )
 
 
+def _resolve_tz(tz_name: str | None) -> tuple[str, tzinfo]:
+    name = str(tz_name or "UTC").strip() or "UTC"
+    if name.upper() in ("UTC", "Z", "ETC/UTC"):
+        return "UTC", timezone.utc
+    try:
+        return name, ZoneInfo(name)
+    except ZoneInfoNotFoundError as exc:
+        raise ResearchError(f"Unknown IANA timezone: {name}") from exc
+
+
 def _resolve_period_bounds(
     period: str,
     *,
     since: str | None = None,
     until: str | None = None,
     now_dt: datetime | None = None,
+    tz: str = "UTC",
 ) -> tuple[str | None, str | None]:
-    ref = (now_dt or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    _tz_label, tz_obj = _resolve_tz(tz)
+    ref_local = (now_dt or datetime.now(timezone.utc)).astimezone(tz_obj)
     p = str(period or "historical").strip().casefold()
     if p == "historical" or p == "all":
         return (timestamp(since) if since else None, timestamp(until) if until else None)
     if p == "daily":
-        start = ref.replace(hour=0, minute=0, second=0, microsecond=0)
-        return start.isoformat(timespec="seconds"), ref.isoformat(timespec="seconds")
+        start = ref_local.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
+        return start.isoformat(timespec="seconds"), ref_local.astimezone(timezone.utc).isoformat(timespec="seconds")
     if p == "weekly":
-        start = (ref - timedelta(days=ref.weekday())).replace(hour=0, minute=0, second=0, microsecond=0)
-        return start.isoformat(timespec="seconds"), ref.isoformat(timespec="seconds")
+        start = (ref_local - timedelta(days=ref_local.weekday())).replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
+        return start.isoformat(timespec="seconds"), ref_local.astimezone(timezone.utc).isoformat(timespec="seconds")
     if p == "monthly":
-        start = ref.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-        return start.isoformat(timespec="seconds"), ref.isoformat(timespec="seconds")
+        start = ref_local.replace(day=1, hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
+        return start.isoformat(timespec="seconds"), ref_local.astimezone(timezone.utc).isoformat(timespec="seconds")
     if p == "custom":
         if not since and not until:
             raise ResearchError("Custom period requires --since and/or --until")
@@ -81,6 +94,8 @@ def _new_bucket() -> dict[str, Any]:
         "unavailable_token_records": 0,
         "_in": 0,
         "_has_in": False,
+        "_uncached_in": 0,
+        "_has_uncached_in": False,
         "_out": 0,
         "_has_out": False,
         "_cached": 0,
@@ -120,8 +135,12 @@ def _accumulate_bucket(bucket: dict[str, Any], row: Mapping[str, Any]) -> None:
         bucket["unavailable_token_records"] += 1
 
     if row.get("input_tokens") is not None:
-        bucket["_in"] += int(row["input_tokens"])
+        in_val = int(row["input_tokens"])
+        bucket["_in"] += in_val
         bucket["_has_in"] = True
+        c_val = int(row["cached_input_tokens"]) if row.get("cached_input_tokens") is not None else 0
+        bucket["_uncached_in"] += max(0, in_val - c_val)
+        bucket["_has_uncached_in"] = True
     if row.get("output_tokens") is not None:
         bucket["_out"] += int(row["output_tokens"])
         bucket["_has_out"] = True
@@ -174,6 +193,7 @@ def _finalize_bucket(bucket: dict[str, Any]) -> dict[str, Any]:
         "requests_count": bucket["requests_count"],
         "retries_count": bucket["retries_count"],
         "input_tokens": in_tok,
+        "uncached_input_tokens": bucket["_uncached_in"] if bucket["_has_uncached_in"] else None,
         "output_tokens": out_tok,
         "cached_input_tokens": bucket["_cached"] if bucket["_has_cached"] else None,
         "reasoning_tokens": bucket["_reas"] if bucket["_has_reas"] else None,
@@ -232,9 +252,11 @@ def usage_summary_report(
     until: str | None = None,
     project: str | None = None,
     now_dt: datetime | None = None,
+    tz: str = "UTC",
 ) -> dict[str, Any]:
     """Build a comprehensive, accuracy-transparent usage analytics report."""
-    since_iso, until_iso = _resolve_period_bounds(period, since=since, until=until, now_dt=now_dt)
+    tz_label, tz_obj = _resolve_tz(tz)
+    since_iso, until_iso = _resolve_period_bounds(period, since=since, until=until, now_dt=now_dt, tz=tz_label)
     rows = _fetch_usage_rows(store, since_iso=since_iso, until_iso=until_iso, project=project)
 
     overall = _new_bucket()
@@ -278,7 +300,11 @@ def usage_summary_report(
             by_work_category[wc] = _new_bucket()
         _accumulate_bucket(by_work_category[wc], r)
 
-        day_key = str(r.get("recorded_at") or "")[:10] or "unknown"
+        raw_rec = str(r.get("recorded_at") or "")
+        try:
+            day_key = datetime.fromisoformat(raw_rec.replace("Z", "+00:00")).astimezone(tz_obj).strftime("%Y-%m-%d") if raw_rec else "unknown"
+        except ValueError:
+            day_key = raw_rec[:10] or "unknown"
         daily_trend.setdefault(day_key, _new_bucket())
         _accumulate_bucket(daily_trend[day_key], r)
 
@@ -317,6 +343,7 @@ def usage_summary_report(
 
     return {
         "period": period,
+        "timezone": tz_label,
         "since": since_iso,
         "until": until_iso,
         "project_filter": project,
@@ -354,9 +381,11 @@ def usage_optimization_report(
     since: str | None = None,
     until: str | None = None,
     now_dt: datetime | None = None,
+    tz: str = "UTC",
 ) -> dict[str, Any]:
     """Analyze budgets, redundant reviews, compaction efficiency, math preservation, and utilization."""
-    since_iso, until_iso = _resolve_period_bounds(period, since=since, until=until, now_dt=now_dt)
+    tz_label, _tz_obj = _resolve_tz(tz)
+    since_iso, until_iso = _resolve_period_bounds(period, since=since, until=until, now_dt=now_dt, tz=tz_label)
     rows = _fetch_usage_rows(store, since_iso=since_iso, until_iso=until_iso)
     budget_eval = evaluate_budgets(store, now_dt=now_dt)
     settings_map = get_task_settings_map(store)
@@ -490,6 +519,7 @@ def usage_optimization_report(
 
     return {
         "period": period,
+        "timezone": tz_label,
         "since": since_iso,
         "until": until_iso,
         "budgets": budget_eval,
@@ -667,13 +697,14 @@ def render_usage_dashboard_html(
                 "<tr>"
                 f"<td>{html.escape(str(k))}</td>"
                 f"<td>{_fmt_num(b.get('requests_count'))}</td>"
+                f"<td>{_fmt_num(b.get('uncached_input_tokens'))}</td>"
+                f"<td>{_fmt_num(b.get('cached_input_tokens'))}</td>"
+                f"<td>{_fmt_num(b.get('output_tokens'))}</td>"
                 f"<td>{_fmt_num(b.get('measured_or_reported_total_tokens'))}</td>"
-                f"<td>{_fmt_num(b.get('locally_estimated_tokens'))}</td>"
-                f"<td>{_fmt_num(b.get('duration_seconds'))}</td>"
                 f"<td>{b['accuracy_breakdown']['provider_measured']}/{b['accuracy_breakdown']['locally_estimated']}/{b['accuracy_breakdown']['unavailable']}</td>"
                 "</tr>"
             )
-        return "".join(out) or "<tr><td colspan='6' class='muted'>No records</td></tr>"
+        return "".join(out) or "<tr><td colspan='7' class='muted'>No records</td></tr>"
 
     cap_rows = []
     for qg, info in sorted(summary.get("provider_availability", {}).items()):
@@ -720,38 +751,45 @@ def render_usage_dashboard_html(
 </head>
 <body>
   <h1>AI Research Orchestrator — Local Usage Analytics</h1>
-  <p class="muted">Period: {html.escape(str(summary.get('period')))} | Local-first report (no external network requests)</p>
+  <p class="muted">Period: {html.escape(str(summary.get('period')))} | Timezone: {html.escape(str(summary.get('timezone', 'UTC')))} | Local-first report (no external network requests)</p>
   <div class="notice">{html.escape(str(summary.get('quota_capacity_disclaimer', QUOTA_CAPACITY_DISCLAIMER)))}</div>
 
   <div class="grid">
     <div class="card"><div class="label">Requests</div><div class="kpi">{_fmt_num(tot.get('requests_count'))}</div></div>
-    <div class="card"><div class="label">Measured Tokens</div><div class="kpi">{_fmt_num(tot.get('measured_or_reported_total_tokens'))}</div></div>
-    <div class="card"><div class="label">Estimated Tokens</div><div class="kpi">{_fmt_num(tot.get('locally_estimated_tokens'))}</div></div>
+    <div class="card"><div class="label">Uncached Input Tokens</div><div class="kpi">{_fmt_num(tot.get('uncached_input_tokens'))}</div></div>
+    <div class="card"><div class="label">Cached Input Tokens</div><div class="kpi">{_fmt_num(tot.get('cached_input_tokens'))}</div></div>
+    <div class="card"><div class="label">Output Tokens</div><div class="kpi">{_fmt_num(tot.get('output_tokens'))}</div></div>
+    <div class="card"><div class="label">Total Measured Tokens</div><div class="kpi">{_fmt_num(tot.get('measured_or_reported_total_tokens'))}</div></div>
     <div class="card"><div class="label">Verified Extra Spend</div><div class="kpi">{spend_display}</div></div>
-    <div class="card"><div class="label">Verified Tasks</div><div class="kpi">{_fmt_num(prod.get('independently_verified_tasks_count'))}</div></div>
     <div class="card"><div class="label">Accuracy (M/E/U)</div><div class="kpi">{acc['provider_measured']}/{acc['locally_estimated']}/{acc['unavailable']}</div></div>
   </div>
 
   <section class="card">
-    <h2>Daily Consumption Trend</h2>
+    <h2>Daily Consumption Trend ({html.escape(str(summary.get('timezone', 'UTC')))})</h2>
     {bars_svg}
   </section>
 
   <section class="card">
     <h2>Provider &amp; Platform Breakdown</h2>
-    <table><thead><tr><th>Provider:Platform</th><th>Requests</th><th>Measured Tokens</th><th>Estimated Tokens</th><th>Duration (s)</th><th>Acc (M/E/U)</th></tr></thead>
+    <table><thead><tr><th>Provider:Platform</th><th>Requests</th><th>Uncached In</th><th>Cached In</th><th>Output</th><th>Total Measured</th><th>Acc (M/E/U)</th></tr></thead>
     <tbody>{_rows_html(summary.get('by_provider_platform', {}))}</tbody></table>
   </section>
 
   <section class="card">
+    <h2>Model &amp; Reasoning Breakdown</h2>
+    <table><thead><tr><th>Model (Reasoning)</th><th>Requests</th><th>Uncached In</th><th>Cached In</th><th>Output</th><th>Total Measured</th><th>Acc (M/E/U)</th></tr></thead>
+    <tbody>{_rows_html(summary.get('by_model_reasoning', {}))}</tbody></table>
+  </section>
+
+  <section class="card">
     <h2>Work Category Breakdown</h2>
-    <table><thead><tr><th>Category</th><th>Requests</th><th>Measured Tokens</th><th>Estimated Tokens</th><th>Duration (s)</th><th>Acc (M/E/U)</th></tr></thead>
+    <table><thead><tr><th>Category</th><th>Requests</th><th>Uncached In</th><th>Cached In</th><th>Output</th><th>Total Measured</th><th>Acc (M/E/U)</th></tr></thead>
     <tbody>{_rows_html(summary.get('by_work_category', {}))}</tbody></table>
   </section>
 
   <section class="card">
     <h2>Project Breakdown</h2>
-    <table><thead><tr><th>Project</th><th>Requests</th><th>Measured Tokens</th><th>Estimated Tokens</th><th>Duration (s)</th><th>Acc (M/E/U)</th></tr></thead>
+    <table><thead><tr><th>Project</th><th>Requests</th><th>Uncached In</th><th>Cached In</th><th>Output</th><th>Total Measured</th><th>Acc (M/E/U)</th></tr></thead>
     <tbody>{_rows_html(summary.get('by_project', {}))}</tbody></table>
   </section>
 
@@ -780,8 +818,9 @@ def write_usage_dashboard(
     since: str | None = None,
     until: str | None = None,
     project: str | None = None,
+    tz: str = "UTC",
 ) -> Path:
-    summary = usage_summary_report(store, period=period, since=since, until=until, project=project)
+    summary = usage_summary_report(store, period=period, since=since, until=until, project=project, tz=tz)
     opt = usage_optimization_report(store, period=period, since=since, until=until)
     html_doc = render_usage_dashboard_html(summary, opt)
     dest = Path(output_path)
@@ -796,14 +835,16 @@ def serve_usage_dashboard(
     host: str = "127.0.0.1",
     port: int = 8765,
     period: str = "historical",
+    tz: str = "UTC",
 ) -> None:
     """Serve the local usage dashboard strictly on loopback."""
     if host not in ("127.0.0.1", "localhost", "::1"):
         raise ResearchError("Local usage dashboard may only bind to loopback (127.0.0.1 / localhost)")
+    tz_label, _ = _resolve_tz(tz)
 
     class _Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:  # noqa: N802
-            summary = usage_summary_report(store, period=period)
+            summary = usage_summary_report(store, period=period, tz=tz_label)
             opt = usage_optimization_report(store, period=period)
             if self.path == "/api/summary.json":
                 payload = json.dumps({"summary": summary, "optimization": opt}, indent=2).encode("utf-8")
