@@ -489,6 +489,49 @@ class UsageAnalyticsTests(unittest.TestCase):
         self.assertIsNone(row["input_tokens"])
         self.assertEqual(row["output_tokens"], 77)
 
+    def test_11_claude_cross_session_dedupe_and_local_timezone_uncached_breakdown(self) -> None:
+        # 1. Resumed Claude Code session copying the same requestId into a new sessionId must NOT double-count!
+        cdir = self.root / "c_resumed" / "proj-a"
+        cdir.mkdir(parents=True)
+        (cdir / "sess1.jsonl").write_text(
+            json.dumps({
+                "type": "assistant", "sessionId": "sess-1", "requestId": "req-shared-1",
+                "timestamp": "2026-12-08T02:30:00Z",  # 2026-12-07 21:30 EST in America/Toronto!
+                "message": {"model": "claude-opus-5-5", "usage": {"input_tokens": 50, "cache_creation_input_tokens": 200, "cache_read_input_tokens": 1000, "output_tokens": 80}},
+            }) + "\n",
+            encoding="utf-8",
+        )
+        (cdir / "sess2.jsonl").write_text(
+            json.dumps({
+                "type": "assistant", "sessionId": "sess-2", "requestId": "req-shared-1",
+                "timestamp": "2026-12-08T02:30:00Z",
+                "message": {"model": "claude-opus-5-5", "usage": {"input_tokens": 50, "cache_creation_input_tokens": 200, "cache_read_input_tokens": 1000, "output_tokens": 80}},
+            }) + "\n",
+            encoding="utf-8",
+        )
+        res = import_external_usage(self.store, "claude_code", path=cdir, allow_external=True)
+        self.assertEqual(res["imported"], 1)
+
+        # 2. Separate uncached vs cached input tokens + timezone grouping (UTC vs America/Toronto)
+        rep_utc = usage_summary_report(self.store, period="historical", tz="UTC")
+        self.assertEqual(rep_utc["totals"]["input_tokens"], 1250)
+        self.assertEqual(rep_utc["totals"]["cached_input_tokens"], 1200)
+        self.assertEqual(rep_utc["totals"]["uncached_input_tokens"], 50)
+        self.assertIn("2026-12-08", rep_utc["daily_trend"])
+
+        try:
+            rep_tor = usage_summary_report(self.store, period="historical", tz="America/Toronto")
+            self.assertEqual(rep_tor["timezone"], "America/Toronto")
+            self.assertIn("2026-12-07", rep_tor["daily_trend"])
+            dash = write_usage_dashboard(self.store, self.root / "tor_dash.html", period="historical", tz="America/Toronto")
+            html_txt = dash.read_text(encoding="utf-8")
+            self.assertIn("America/Toronto", html_txt)
+            self.assertIn("Uncached Input Tokens", html_txt)
+            self.assertIn("Model &amp; Reasoning Breakdown", html_txt)
+        except ResearchError:
+            # Windows runners without optional tzdata package may lack America/Toronto; UTC always works.
+            pass
+
 
 if __name__ == "__main__":
     unittest.main()

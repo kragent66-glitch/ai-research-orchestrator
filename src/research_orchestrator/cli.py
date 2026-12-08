@@ -490,6 +490,7 @@ def _register_usage_parser(sub) -> None:
     c.add_argument("--since")
     c.add_argument("--until")
     c.add_argument("--project")
+    c.add_argument("--tz", default="UTC", help="IANA timezone name (e.g., America/Toronto)")
     c.add_argument("--format", choices=("text", "json"), default="text")
 
     src = us.add_parser("sources", help="Inspect or explicitly enable/disable external usage import sources")
@@ -500,6 +501,7 @@ def _register_usage_parser(sub) -> None:
     c.add_argument("source", choices=sorted(SUPPORTED_EXTERNAL_SOURCES.keys()))
     c.add_argument("--path")
     c.add_argument("--project")
+    c.add_argument("--tz", default="UTC", help="IANA timezone name (e.g., America/Toronto)")
     c.add_argument("--format", choices=("text", "json"), default="text")
     c = ss.add_parser("disable")
     c.add_argument("source", choices=sorted(SUPPORTED_EXTERNAL_SOURCES.keys()))
@@ -530,6 +532,7 @@ def _register_usage_parser(sub) -> None:
     c.add_argument("--since")
     c.add_argument("--until")
     c.add_argument("--project")
+    c.add_argument("--tz", default="UTC", help="IANA timezone name (e.g., America/Toronto)")
 
     b = us.add_parser("budget", help="Configure or inspect token, request, and execution-time budgets")
     bs = b.add_subparsers(dest="budget_action", required=True)
@@ -620,6 +623,7 @@ def _register_portfolio_parser(sub) -> None:
     c.add_argument("--format", choices=("text", "json"), default="json")
     c = ms.add_parser("list")
     c.add_argument("--project")
+    c.add_argument("--tz", default="UTC", help="IANA timezone name (e.g., America/Toronto)")
     c.add_argument("--format", choices=("text", "json"), default="text")
     c = ms.add_parser("update")
     c.add_argument("milestone_id")
@@ -1171,7 +1175,7 @@ def _handle_editorial(s: Store, args) -> None:
 
 def _handle_usage(s: Store, args) -> None:
     if args.action == "summary":
-        rep = usage_summary_report(s, period=args.period, since=args.since, until=args.until, project=args.project)
+        rep = usage_summary_report(s, period=args.period, since=args.since, until=args.until, project=args.project, tz=args.tz)
         output(rep) if args.format == "json" else print(format_usage_summary(rep))
     elif args.action == "sources":
         if args.source_action == "list":
@@ -1213,10 +1217,10 @@ def _handle_usage(s: Store, args) -> None:
     elif args.action == "dashboard":
         if args.serve:
             print(f"Serving local usage dashboard on http://{args.host}:{args.port} (Ctrl+C to stop)")
-            serve_usage_dashboard(s, host=args.host, port=args.port, period=args.period)
+            serve_usage_dashboard(s, host=args.host, port=args.port, period=args.period, tz=args.tz)
         else:
             dest = args.output or str(s.directory / "usage-dashboard.html")
-            written = write_usage_dashboard(s, dest, period=args.period, since=args.since, until=args.until, project=args.project)
+            written = write_usage_dashboard(s, dest, period=args.period, since=args.since, until=args.until, project=args.project, tz=args.tz)
             print(f"Wrote local usage dashboard to {written}")
     elif args.action == "budget":
         if args.budget_action == "list":
