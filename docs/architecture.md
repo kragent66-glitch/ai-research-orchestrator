@@ -23,6 +23,9 @@ src/
 │   ├── usage_state.py        # Additive usage ledger, quota events, budgets, and opt-in external source state
 │   ├── usage_importers.py    # Authorized opt-in external importers (Claude Code, Codex, Gemini, web exports)
 │   ├── usage_analytics.py    # Usage reports, optimization insights, JSON/CSV export, and local HTML dashboard
+│   ├── portfolio_state.py    # Central multi-workspace portfolio registry, milestones, and dashboard item links
+│   ├── portfolio.py          # Cross-workspace portfolio views, acceptance queues, and editorial pass triggers
+│   ├── dashboard_sync.py     # Configurable GitHub Issues/Projects V2 sync with field ownership & coexistence
 │   ├── reporting.py    # Overnight report synthesis without fabricated quota or completion claims
 │   ├── privacy.py      # Heuristic publication scanner (secrets, user paths, emails, DB companions)
 │   ├── github_state.py # OS file lock (github-sync.lock) and local github_issues association table

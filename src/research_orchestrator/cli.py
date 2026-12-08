@@ -62,6 +62,27 @@ from .runtime_state import (
 )
 from .scheduler import AutonomousScheduler
 from .store import ResearchError, Store, read_json
+from .dashboard_sync import (
+    apply_dashboard_sync,
+    configure_dashboard_from_file,
+    plan_dashboard_sync,
+)
+from .portfolio import (
+    format_portfolio_report,
+    portfolio_dashboard_report,
+    trigger_portfolio_editorial_pass,
+)
+from .portfolio_state import (
+    VALID_MILESTONE_STATUSES,
+    VALID_SUBMISSION_STATUSES,
+    add_portfolio_milestone,
+    list_portfolio_milestones,
+    list_portfolio_projects,
+    load_dashboard_config,
+    register_portfolio_project,
+    unregister_portfolio_project,
+    update_portfolio_milestone,
+)
 from .usage_analytics import (
     export_usage_csv,
     export_usage_json,
@@ -323,6 +344,8 @@ def parser():
     _register_lifecycle_parser(sub)
     _register_editorial_parser(sub)
     _register_usage_parser(sub)
+    _register_portfolio_parser(sub)
+    _register_dashboard_parser(sub)
 
     sub.add_parser("proof", help="Run bundled ResearchProof (see research proof --help)", add_help=False)
     return p
@@ -550,6 +573,90 @@ def _register_usage_parser(sub) -> None:
     c.add_argument("--accuracy", choices=VALID_TOKEN_ACCURACY, default="manual_reported")
     c.add_argument("--estimation-method", default="")
     c.add_argument("--dedupe-key")
+    c.add_argument("--format", choices=("text", "json"), default="json")
+
+
+def _register_portfolio_parser(sub) -> None:
+    p = sub.add_parser("portfolio", help="Central multi-workspace academic research portfolio registry and views")
+    ps = p.add_subparsers(dest="action", required=True)
+
+    c = ps.add_parser("register", help="Register an authorized research workspace in the portfolio")
+    c.add_argument("project_id")
+    c.add_argument("--workspace", required=True)
+    c.add_argument("--name")
+    c.add_argument("--repo")
+    c.add_argument("--journal", default="")
+    c.add_argument("--submission-status", choices=VALID_SUBMISSION_STATUSES, default="not_submitted")
+    c.add_argument("--priority", type=int, default=50)
+    c.add_argument("--due")
+    c.add_argument("--format", choices=("text", "json"), default="json")
+
+    c = ps.add_parser("unregister", help="Remove a project from the central portfolio registry")
+    c.add_argument("project_id")
+
+    c = ps.add_parser("list", help="List registered research projects")
+    c.add_argument("--format", choices=("text", "json"), default="text")
+
+    c = ps.add_parser("status", help="Inspect live portfolio status, queues, editorial state, and usage")
+    c.add_argument("--project")
+    c.add_argument("--period", choices=("daily", "weekly", "monthly", "historical"), default="historical")
+    c.add_argument("--format", choices=("text", "json"), default="text")
+
+    c = ps.add_parser("report", help="Generate consolidated portfolio report (text or JSON)")
+    c.add_argument("--project")
+    c.add_argument("--period", choices=("daily", "weekly", "monthly", "historical"), default="historical")
+    c.add_argument("--format", choices=("text", "json"), default="text")
+    c.add_argument("--output")
+
+    m = ps.add_parser("milestone", help="Manage scientific milestones across portfolio projects")
+    ms = m.add_subparsers(dest="ms_action", required=True)
+    c = ms.add_parser("add")
+    c.add_argument("project_id")
+    c.add_argument("--title", required=True)
+    c.add_argument("--due")
+    c.add_argument("--status", choices=VALID_MILESTONE_STATUSES, default="planned")
+    c.add_argument("--task")
+    c.add_argument("--notes", default="")
+    c.add_argument("--format", choices=("text", "json"), default="json")
+    c = ms.add_parser("list")
+    c.add_argument("--project")
+    c.add_argument("--format", choices=("text", "json"), default="text")
+    c = ms.add_parser("update")
+    c.add_argument("milestone_id")
+    c.add_argument("--status", required=True, choices=VALID_MILESTONE_STATUSES)
+    c.add_argument("--notes")
+    c.add_argument("--format", choices=("text", "json"), default="json")
+
+
+def _register_dashboard_parser(sub) -> None:
+    d = sub.add_parser("dashboard", help="Configurable academic GitHub Issues and Projects V2 dashboard integration")
+    ds = d.add_subparsers(dest="action", required=True)
+
+    c = ds.add_parser("configure", help="Validate and save a GitHub dashboard integration configuration")
+    c.add_argument("--config", required=True)
+    c.add_argument("--name", default="default")
+    c.add_argument("--format", choices=("text", "json"), default="json")
+
+    c = ds.add_parser("plan", help="Preview outbound/inbound dashboard sync actions, conflicts, and SHA-256 digest")
+    c.add_argument("--config")
+    c.add_argument("--name", default="default")
+    c.add_argument("--format", choices=("text", "json"), default="json")
+
+    c = ds.add_parser("sync", help="Apply an approved dashboard sync plan")
+    c.add_argument("--config")
+    c.add_argument("--name", default="default")
+    c.add_argument("--approve-digest")
+    c.add_argument("--auto-safe", action="store_true")
+    c.add_argument("--format", choices=("text", "json"), default="json")
+
+    c = ds.add_parser("trigger-editorial", help="Explicitly initiate an editorial pass for a registered portfolio project")
+    c.add_argument("project_id")
+    c.add_argument("--researcher", required=True)
+    c.add_argument("--pass-type", default="prose")
+    c.add_argument("--sections")
+    c.add_argument("--manuscript")
+    c.add_argument("--activate-editorial", action="store_true")
+    c.add_argument("--note", default="")
     c.add_argument("--format", choices=("text", "json"), default="json")
 
 
@@ -877,6 +984,10 @@ def main(argv=None):
             _handle_editorial(s, args)
         elif args.command == "usage":
             _handle_usage(s, args)
+        elif args.command == "portfolio":
+            _handle_portfolio(s, args)
+        elif args.command == "dashboard":
+            _handle_dashboard(s, args)
         elif args.command == "proof":
             raise ResearchError("Use research proof as the first subcommand; provide explicit ledger paths")
         return 0
@@ -1171,3 +1282,106 @@ def _handle_usage(s: Store, args) -> None:
             spend_verification="unknown",
         )
         output(res) if args.format == "json" else print(f"Recorded manual usage entry: {res.get('id') or res.get('skipped_reason')}")
+
+
+def _handle_portfolio(s: Store, args) -> None:
+    if args.action == "register":
+        res = register_portfolio_project(
+            s,
+            args.project_id,
+            args.workspace,
+            display_name=args.name,
+            repository=args.repo,
+            target_journal=args.journal,
+            submission_status=args.submission_status,
+            priority=args.priority,
+            due=args.due,
+        )
+        output(res) if args.format == "json" else print(f"Registered portfolio project {res['project_id']}")
+    elif args.action == "unregister":
+        removed = unregister_portfolio_project(s, args.project_id)
+        print(f"Unregistered {removed} project(s)")
+    elif args.action == "list":
+        rows = list_portfolio_projects(s)
+        if args.format == "json":
+            output(rows)
+        else:
+            for r in rows:
+                print(f"{r['project_id']} [P{r['priority']}] {r['display_name']} | repo={r.get('repository') or '-'} | submission={r['submission_status']} | sync={r['last_sync_status']}")
+            if not rows:
+                print("No portfolio projects registered.")
+    elif args.action in ("status", "report"):
+        rep = portfolio_dashboard_report(s, project_id=args.project, usage_period=args.period)
+        rendered = json.dumps(rep, indent=2, sort_keys=True) + "\n" if args.format == "json" else format_portfolio_report(rep) + "\n"
+        if args.action == "report" and args.output:
+            dest = Path(args.output)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(rendered, encoding="utf-8")
+            print(f"Wrote portfolio report to {dest}")
+        else:
+            output(rep) if args.format == "json" else print(format_portfolio_report(rep))
+    elif args.action == "milestone":
+        if args.ms_action == "add":
+            res = add_portfolio_milestone(
+                s,
+                args.project_id,
+                args.title,
+                due=args.due,
+                status=args.status,
+                linked_task=args.task,
+                notes=args.notes,
+            )
+            output(res) if args.format == "json" else print(f"Added milestone {res['id']} to {res['project_id']}")
+        elif args.ms_action == "list":
+            rows = list_portfolio_milestones(s, project_id=args.project)
+            if args.format == "json":
+                output(rows)
+            else:
+                for m in rows:
+                    print(f"{m['id']} [{m['status']}] {m['project_id']} due={m.get('due') or '-'} | {m['title']}")
+                if not rows:
+                    print("No portfolio milestones recorded.")
+        elif args.ms_action == "update":
+            res = update_portfolio_milestone(s, args.milestone_id, status=args.status, notes=args.notes)
+            output(res) if args.format == "json" else print(f"Updated milestone {res['id']} -> {res['status']}")
+
+
+def _resolve_dashboard_cfg(s: Store, args) -> dict:
+    if getattr(args, "config", None):
+        return read_json(args.config)
+    saved = load_dashboard_config(s, name=getattr(args, "name", "default"))
+    if saved is None:
+        raise ResearchError("No saved dashboard config found; pass --config PATH or run `research dashboard configure --config PATH`")
+    return saved
+
+
+def _handle_dashboard(s: Store, args) -> None:
+    if args.action == "configure":
+        res = configure_dashboard_from_file(s, args.config, name=args.name)
+        output(res) if args.format == "json" else print(f"Saved dashboard configuration '{res['name']}'")
+    elif args.action == "plan":
+        cfg = _resolve_dashboard_cfg(s, args)
+        res = plan_dashboard_sync(s, cfg)
+        if args.format == "json":
+            output(res)
+        else:
+            print(f"Dashboard Sync Plan ({res['repository']} | export_level={res['export_level']})")
+            print(f"- Outbound actions: {len(res['outbound_actions'])} | Inbound updates: {len(res['inbound_updates'])} | Imports: {len(res['inbound_imports'])}")
+            print(f"- Conflicts: {len(res['conflicts'])} | Anomalies: {len(res['anomalies'])} | Ignored non-research: {res['ignored_non_research_count']}")
+            print(f"- Approval digest: {res['approval_digest']}")
+    elif args.action == "sync":
+        cfg = _resolve_dashboard_cfg(s, args)
+        res = apply_dashboard_sync(s, cfg, approve_digest=args.approve_digest, auto_safe=args.auto_safe)
+        output(res) if args.format == "json" else print(f"Synced dashboard {res['repository']} (created={len(res['created_issues'])}, updated={len(res['updated_issues'])}, imported={len(res['imported_tasks'])})")
+    elif args.action == "trigger-editorial":
+        res = trigger_portfolio_editorial_pass(
+            s,
+            args.project_id,
+            researcher=args.researcher,
+            pass_type=args.pass_type,
+            sections=_split_csv(args.sections),
+            manuscript_path=args.manuscript,
+            activate_editorial=args.activate_editorial,
+            note=args.note,
+        )
+        output(res) if args.format == "json" else print(f"Triggered editorial pass for {res['project_id']} (authorized by {res['authorized_by']})")
