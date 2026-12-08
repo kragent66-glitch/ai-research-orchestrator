@@ -203,6 +203,119 @@ class GitHub:
         need(result["updateProjectV2ItemFieldValue"]["projectV2Item"]["id"] == item,
              "Unexpected project mutation result")
 
+    def project_schema(self, project_id, allow_public):
+        """Inspect ProjectV2 visibility and all fields (single-select, text, number, date)."""
+        query = """query($id:ID!,$after:String) {
+          node(id:$id) { __typename ... on ProjectV2 { id title public
+            fields(first:100,after:$after) { nodes {
+              __typename
+              ... on ProjectV2FieldCommon { id name dataType }
+              ... on ProjectV2SingleSelectField { options { id name } }
+            } pageInfo { hasNextPage endCursor } }
+          } } }"""
+        fields_map = {}
+        after = None
+        is_public = None
+        title_str = ""
+        for _ in range(MAX_PAGES):
+            node = self.graphql(query, {"id": project_id, "after": after}).get("node")
+            need(isinstance(node, dict) and node.get("__typename") == "ProjectV2" and node.get("id") == project_id,
+                 "Project not found or not a ProjectV2")
+            need(type(node.get("public")) is bool, "Unknown project visibility")
+            is_public = node["public"]
+            title_str = str(node.get("title") or "")
+            need(allow_public or not is_public, "Public project requires allow_public=true")
+            fconn = node["fields"]
+            need(isinstance(fconn.get("nodes"), list), "Incomplete project field inventory")
+            for f in fconn["nodes"]:
+                if not isinstance(f, dict) or not f.get("name") or not f.get("id"):
+                    continue
+                opts = {}
+                if isinstance(f.get("options"), list):
+                    for o in f["options"]:
+                        if isinstance(o, dict) and o.get("name") and o.get("id"):
+                            opts[str(o["name"])] = str(o["id"])
+                fields_map[str(f["name"])] = {
+                    "id": str(f["id"]),
+                    "dataType": str(f.get("dataType") or ""),
+                    "options": opts,
+                }
+            after = next_cursor(fconn, after)
+            if after is None:
+                return {"id": project_id, "title": title_str, "public": is_public, "fields": fields_map}
+        raise ResearchError("Project field pagination safety limit reached")
+
+    def project_items_full(self, project_id):
+        """Paginate all ProjectV2 items with issue identity and custom field values."""
+        query = """query($id:ID!,$after:String) {
+          node(id:$id) { ... on ProjectV2 { items(first:100,after:$after,archivedStates:[ARCHIVED,NOT_ARCHIVED]) {
+            nodes {
+              id isArchived updatedAt
+              content { __typename ... on Issue { id number repository { nameWithOwner } } }
+              fieldValues(first:50) { nodes {
+                __typename
+                ... on ProjectV2ItemFieldSingleSelectValue { name optionId field { ... on ProjectV2FieldCommon { name } } }
+                ... on ProjectV2ItemFieldTextValue { text field { ... on ProjectV2FieldCommon { name } } }
+                ... on ProjectV2ItemFieldNumberValue { number field { ... on ProjectV2FieldCommon { name } } }
+                ... on ProjectV2ItemFieldDateValue { date field { ... on ProjectV2FieldCommon { name } } }
+              } }
+            } pageInfo { hasNextPage endCursor } } } } }"""
+        rows = []
+        after = None
+        for _ in range(MAX_PAGES):
+            node = self.graphql(query, {"id": project_id, "after": after}).get("node")
+            need(isinstance(node, dict) and "items" in node, "Cannot inspect project items")
+            conn = node["items"]
+            need(isinstance(conn.get("nodes"), list), "Incomplete project inventory")
+            for item in conn["nodes"]:
+                if not isinstance(item, dict) or not item.get("id"):
+                    continue
+                need(type(item.get("isArchived")) is bool, "Incomplete project item")
+                content = item.get("content") or {}
+                issue_nid = content.get("id") if content.get("__typename") == "Issue" else None
+                issue_num = content.get("number") if content.get("__typename") == "Issue" else None
+                issue_repo = (content.get("repository") or {}).get("nameWithOwner") if content.get("__typename") == "Issue" else None
+                fvals = {}
+                fv_nodes = (item.get("fieldValues") or {}).get("nodes") or []
+                for fv in fv_nodes:
+                    if not isinstance(fv, dict):
+                        continue
+                    fname = (fv.get("field") or {}).get("name")
+                    if not fname:
+                        continue
+                    tname = fv.get("__typename")
+                    if tname == "ProjectV2ItemFieldSingleSelectValue":
+                        fvals[str(fname)] = {"name": fv.get("name"), "optionId": fv.get("optionId")}
+                    elif tname == "ProjectV2ItemFieldTextValue":
+                        fvals[str(fname)] = fv.get("text")
+                    elif tname == "ProjectV2ItemFieldNumberValue":
+                        fvals[str(fname)] = fv.get("number")
+                    elif tname == "ProjectV2ItemFieldDateValue":
+                        fvals[str(fname)] = fv.get("date")
+                rows.append({
+                    "id": str(item["id"]),
+                    "archived": item["isArchived"],
+                    "updated_at": item.get("updatedAt"),
+                    "issue_node_id": issue_nid,
+                    "issue_number": issue_num,
+                    "issue_repo": issue_repo,
+                    "fields": fvals,
+                })
+            after = next_cursor(conn, after)
+            if after is None:
+                return rows
+        raise ResearchError("Project item pagination safety limit reached")
+
+    def set_project_field_value(self, project_id, item_id, field_id, value_input):
+        """Update a single custom field value (single-select, text, number, or date) on a ProjectV2 item."""
+        q = """mutation($project:ID!,$item:ID!,$field:ID!,$value:ProjectV2FieldValue!) {
+          updateProjectV2ItemFieldValue(input:{projectId:$project,itemId:$item,fieldId:$field,value:$value}) {
+            projectV2Item { id }
+          } }"""
+        result = self.graphql(q, {"project": project_id, "item": item_id, "field": field_id, "value": value_input})
+        need(result["updateProjectV2ItemFieldValue"]["projectV2Item"]["id"] == item_id,
+             "Unexpected project field mutation result")
+
 
 def marker(alias):
     return "<!-- aro-managed:" + alias + " -->"

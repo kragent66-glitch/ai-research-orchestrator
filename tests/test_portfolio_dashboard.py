@@ -55,12 +55,22 @@ def _init_git(root: Path) -> None:
 
 
 class FakeGitHubDashboardClient:
-    """In-memory synthetic GitHub REST client for deterministic Milestone B validation."""
+    """In-memory synthetic GitHub REST + Projects V2 GraphQL client for deterministic validation."""
 
-    def __init__(self, *, private: bool = True, initial_issues: list[dict] | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        private: bool = True,
+        initial_issues: list[dict] | None = None,
+        project_schema: dict | None = None,
+        initial_project_items: list[dict] | None = None,
+    ) -> None:
         self.private = private
         self._issues: list[dict] = [dict(x) for x in (initial_issues or [])]
         self._next_num = max((int(i["number"]) for i in self._issues), default=0) + 1
+        self._project_schema = project_schema
+        self._project_items: list[dict] = [dict(x) for x in (initial_project_items or [])]
+        self._next_pitem = len(self._project_items) + 1
         self.calls: list[tuple[str, str]] = []
 
     def request(self, method: str, path: str, payload: dict | None = None) -> dict:
@@ -85,8 +95,10 @@ class FakeGitHubDashboardClient:
             num = int(path.rsplit("/", 1)[-1])
             for item in self._issues:
                 if item["number"] == num:
-                    item["title"] = payload["title"]
-                    item["body"] = payload["body"]
+                    if "title" in payload:
+                        item["title"] = payload["title"]
+                    if "body" in payload:
+                        item["body"] = payload["body"]
                     item["updated_at"] = "2026-12-07T18:05:00Z"
                     return dict(item)
             raise ResearchError(f"Issue #{num} not found")
@@ -95,6 +107,55 @@ class FakeGitHubDashboardClient:
     def issues(self, repo: str) -> list[dict]:
         self.calls.append(("LIST_ISSUES", repo))
         return [dict(i) for i in self._issues]
+
+    def project_schema(self, project_id: str, allow_public: bool) -> dict:
+        self.calls.append(("PROJECT_SCHEMA", project_id))
+        if self._project_schema is None:
+            raise ResearchError("No synthetic ProjectV2 schema configured")
+        if self._project_schema.get("public") and not allow_public:
+            raise ResearchError("Public project requires allow_public=true")
+        return dict(self._project_schema)
+
+    def project_items_full(self, project_id: str) -> list[dict]:
+        self.calls.append(("PROJECT_ITEMS", project_id))
+        return [
+            {**it, "fields": dict(it.get("fields") or {})}
+            for it in self._project_items
+        ]
+
+    def add_item(self, project_id: str, issue_node_id: str) -> str:
+        self.calls.append(("ADD_PROJECT_ITEM", issue_node_id))
+        pid = f"PVTI_synth_{self._next_pitem}"
+        self._next_pitem += 1
+        num = next((i["number"] for i in self._issues if i["node_id"] == issue_node_id), None)
+        self._project_items.append({
+            "id": pid,
+            "archived": False,
+            "updated_at": "2026-12-07T18:00:00Z",
+            "issue_node_id": issue_node_id,
+            "issue_number": num,
+            "fields": {},
+        })
+        return pid
+
+    def set_project_field_value(self, project_id: str, item_id: str, field_id: str, value_input: dict) -> None:
+        self.calls.append(("SET_PROJECT_FIELD", f"{item_id}:{field_id}"))
+        fname = next((k for k, v in self._project_schema["fields"].items() if v["id"] == field_id), field_id)
+        for it in self._project_items:
+            if it["id"] == item_id:
+                if "singleSelectOptionId" in value_input:
+                    oid = value_input["singleSelectOptionId"]
+                    oname = next((k for k, v in self._project_schema["fields"][fname]["options"].items() if v == oid), oid)
+                    it["fields"][fname] = {"name": oname, "optionId": oid}
+                elif "text" in value_input:
+                    it["fields"][fname] = value_input["text"]
+                elif "number" in value_input:
+                    it["fields"][fname] = value_input["number"]
+                elif "date" in value_input:
+                    it["fields"][fname] = value_input["date"]
+                it["updated_at"] = "2026-12-07T18:10:00Z"
+                return
+        raise ResearchError(f"Unknown synthetic project item: {item_id}")
 
 
 class PortfolioAndDashboardTests(unittest.TestCase):
@@ -483,6 +544,205 @@ class PortfolioAndDashboardTests(unittest.TestCase):
         apply_dashboard_sync(self.hub, cfg_ok, approve_digest=p2["approval_digest"], client=client2)
         p3 = plan_dashboard_sync(self.hub, cfg_ok, client=client2)
         self.assertEqual(len(p3["inbound_updates"]), 0)  # Strictly idempotent!
+
+    def test_08_projects_v2_custom_fields_existing_membership_and_non_destructive_body(self) -> None:
+        self._seed_review_task(self.ws1, "T-1", "Prove Lemma 4")
+        set_lifecycle_phase(self.ws1, "scientific_verification", actor="pi", actor_kind="human", reason="Proof drafted")
+        record_usage_event(
+            self.ws1,
+            dedupe_key="pv2:u1",
+            source_category="orchestrator",
+            source_name="orchestrator",
+            provider="anthropic",
+            input_tokens=1200,
+            output_tokens=300,
+            token_accuracy="provider_measured",
+        )
+        register_portfolio_project(self.hub, "alpha", self.ws1_root, repository="example-org/board")
+        alias = uuid.uuid4().hex
+
+        schema = {
+            "id": "PVT_synth_1",
+            "title": "Academic Board",
+            "public": False,
+            "fields": {
+                "Status": {"id": "F_status", "dataType": "SINGLE_SELECT", "options": {"In Review": "OPT_rev", "Done": "OPT_done"}},
+                "Category": {"id": "F_cat", "dataType": "SINGLE_SELECT", "options": {"Research": "OPT_res", "Teaching": "OPT_teach"}},
+                "Priority": {"id": "F_prio", "dataType": "NUMBER", "options": {}},
+                "Due Date": {"id": "F_due", "dataType": "DATE", "options": {}},
+                "Lifecycle Phase": {"id": "F_lc", "dataType": "TEXT", "options": {}},
+                "Editorial Status": {"id": "F_ed", "dataType": "TEXT", "options": {}},
+                "Verification": {"id": "F_ver", "dataType": "TEXT", "options": {}},
+                "AI Measured Tokens": {"id": "F_tok", "dataType": "NUMBER", "options": {}},
+                "Personal Notes": {"id": "F_notes", "dataType": "TEXT", "options": {}},
+            },
+        }
+        client = FakeGitHubDashboardClient(
+            private=True,
+            project_schema=schema,
+            initial_issues=[
+                {
+                    "number": 42,
+                    "node_id": "I_existing_42",
+                    "title": "My Existing Research Issue Title",
+                    "body": "Important human-authored notes that MUST NOT be overwritten.",
+                    "state": "open",
+                    "labels": [{"name": "research"}],
+                    "updated_at": "2026-12-08T10:00:00Z",
+                },
+                {
+                    "number": 43,
+                    "node_id": "I_teach_43",
+                    "title": "Grade Exam",
+                    "body": "Teaching only",
+                    "state": "open",
+                    "labels": [],
+                    "updated_at": "2026-12-08T10:00:00Z",
+                },
+            ],
+            initial_project_items=[
+                {
+                    "id": "PVTI_existing_42",
+                    "archived": False,
+                    "updated_at": "2026-12-08T10:00:00Z",
+                    "issue_node_id": "I_existing_42",
+                    "issue_number": 42,
+                    "fields": {
+                        "Category": {"name": "Research", "optionId": "OPT_res"},
+                        "Priority": 88,
+                        "Due Date": "2027-03-01",
+                        "Personal Notes": "Keep my manual board note intact!",
+                    },
+                },
+                {
+                    "id": "PVTI_teach_43",
+                    "archived": False,
+                    "updated_at": "2026-12-08T10:00:00Z",
+                    "issue_node_id": "I_teach_43",
+                    "issue_number": 43,
+                    "fields": {
+                        "Category": {"name": "Teaching", "optionId": "OPT_teach"},
+                    },
+                },
+            ],
+        )
+
+        cfg = {
+            "repository": "example-org/board",
+            "allowed_repositories": ["example-org/board"],
+            "allow_public": False,
+            "export_level": "project_metadata",
+            "task_bindings": [
+                {"project_id": "alpha", "task_id": "T-1", "alias": alias, "issue_number": 42},
+            ],
+            "project": {
+                "id": "PVT_synth_1",
+                "category_field": "Category",
+                "status_field": "Status",
+                "status_options": {"review": "In Review", "approved": "Done"},
+                "fields": {
+                    "priority": {"name": "Priority", "type": "number"},
+                    "due": {"name": "Due Date", "type": "date"},
+                    "lifecycle_phase": {"name": "Lifecycle Phase", "type": "text"},
+                    "editorial_status": {"name": "Editorial Status", "type": "text"},
+                    "verification_status": {"name": "Verification", "type": "text"},
+                    "usage_tokens": {"name": "AI Measured Tokens", "type": "number"},
+                },
+            },
+        }
+
+        plan = plan_dashboard_sync(self.hub, cfg, client=client)
+        # Teaching item (#43) ignored via ProjectV2 Category field!
+        self.assertEqual(plan["ignored_non_research_count"], 1)
+        # Existing board membership preserved -> NO add_project_item!
+        self.assertFalse(any(a["action"] == "add_project_item" for a in plan["project_actions"]))
+        # Inbound priority (88) and due (2027-03-01) read from ProjectV2 custom fields!
+        self.assertEqual(len(plan["inbound_updates"]), 1)
+        self.assertEqual(plan["inbound_updates"][0]["fields"]["priority"], 88)
+        self.assertIn("2027-03-01", plan["inbound_updates"][0]["fields"]["due"])
+
+        res = apply_dashboard_sync(self.hub, cfg, approve_digest=plan["approval_digest"], client=client)
+        self.assertEqual(len(res["added_project_items"]), 0)
+        self.assertGreaterEqual(len(res["updated_project_fields"]), 5)
+
+        # Verify existing issue title & human-authored description preserved verbatim!
+        iss42 = client._issues[0]
+        self.assertEqual(iss42["title"], "My Existing Research Issue Title")
+        self.assertIn("Important human-authored notes that MUST NOT be overwritten.", iss42["body"])
+        self.assertIn(f"<!-- aro-dashboard:{alias}:start -->", iss42["body"])
+        self.assertIn(f"<!-- aro-dashboard:{alias}:end -->", iss42["body"])
+
+        # Verify manually maintained ProjectV2 field ("Personal Notes") was NEVER touched!
+        p42 = client._project_items[0]["fields"]
+        self.assertEqual(p42["Personal Notes"], "Keep my manual board note intact!")
+        self.assertEqual(p42["Status"]["name"], "In Review")
+        self.assertEqual(p42["Lifecycle Phase"], "scientific_verification")
+        self.assertEqual(p42["Editorial Status"], "ready")
+        self.assertEqual(p42["Verification"], "ai_reviewed_pass")
+        self.assertEqual(p42["AI Measured Tokens"], 1500.0)
+
+        # Second plan must be 100% idempotent (0 outbound, 0 project actions, 0 inbound)!
+        plan2 = plan_dashboard_sync(self.hub, cfg, client=client)
+        self.assertEqual(plan2["outbound_actions"], [])
+        self.assertEqual(plan2["project_actions"], [])
+        self.assertEqual(plan2["inbound_updates"], [])
+
+        # Moving ProjectV2 Status to "Done" while local task is still 'review' triggers human_gate_violation!
+        client._project_items[0]["fields"]["Status"] = {"name": "Done", "optionId": "OPT_done"}
+        plan_gate = plan_dashboard_sync(self.hub, cfg, client=client)
+        self.assertTrue(any(c["kind"] == "human_gate_violation" for c in plan_gate["conflicts"]))
+
+    def test_09_projects_v2_hardening_regressions(self) -> None:
+        self._seed_review_task(self.ws1, "T-1", "Prove Lemma 5")
+        register_portfolio_project(self.hub, "alpha", self.ws1_root, repository="example-org/board")
+        alias = uuid.uuid4().hex
+        schema = {
+            "id": "PVT_h1",
+            "title": "Board",
+            "public": False,
+            "fields": {
+                "Status": {"id": "F_s", "dataType": "SINGLE_SELECT", "options": {"In Review": "O_rev", "Done": "O_done"}},
+                "Category": {"id": "F_c", "dataType": "SINGLE_SELECT", "options": {"Research": "O_res"}},
+            },
+        }
+        # 1. Multi-repo #42 collision: board has other-org/other-repo#42 (node I_other_42), NOT board#42 (node I_board_42)
+        client = FakeGitHubDashboardClient(
+            private=True,
+            project_schema=schema,
+            initial_issues=[
+                {"number": 42, "node_id": "I_board_42", "title": "Research task: analyze survey", "body": "My notes", "state": "open", "labels": [{"name": "research"}]},
+            ],
+            initial_project_items=[
+                {"id": "PVTI_other_42", "archived": False, "updated_at": "2026-12-08T10:00:00Z", "issue_node_id": "I_other_42", "issue_number": 42, "issue_repo": "other-org/other-repo", "fields": {}},
+            ],
+        )
+        cfg = {
+            "repository": "example-org/board",
+            "allowed_repositories": ["example-org/board"],
+            "allow_public": False,
+            "export_level": "opaque_aliases",
+            "project_fields_only": True,
+            "task_bindings": [{"project_id": "alpha", "task_id": "T-1", "alias": alias, "issue_number": 42}],
+            "project": {"id": "PVT_h1", "status_field": "Status", "status_options": {"review": "In Review", "approved": "Done"}},
+        }
+        p1 = plan_dashboard_sync(self.hub, cfg, client=client)
+        # Must NOT match other-org/other-repo#42; must plan add_project_item for I_board_42!
+        self.assertTrue(any(a["action"] == "add_project_item" for a in p1["project_actions"]))
+        # project_fields_only=True -> zero issue PATCHes!
+        self.assertEqual(p1["outbound_actions"], [])
+        apply_dashboard_sync(self.hub, cfg, approve_digest=p1["approval_digest"], client=client)
+        self.assertEqual(client._issues[0]["title"], "Research task: analyze survey")
+        self.assertEqual(client._issues[0]["body"], "My notes")
+
+        # 2. Archived item refusal
+        client._project_items[-1]["archived"] = True
+        p_arch = plan_dashboard_sync(self.hub, cfg, client=client)
+        self.assertTrue(any(a["kind"] == "archived_project_item" for a in p_arch["anomalies"]))
+
+        # 3. Public ProjectV2 board rejected when allow_public=False
+        client._project_schema["public"] = True
+        with self.assertRaises(ResearchError):
+            plan_dashboard_sync(self.hub, cfg, client=client)
 
 
 if __name__ == "__main__":

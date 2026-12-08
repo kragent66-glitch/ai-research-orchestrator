@@ -373,7 +373,7 @@ def upsert_dashboard_item_link(
                     issue_number=COALESCE(?, issue_number),
                     issue_node_id=COALESCE(?, issue_node_id),
                     project_item_id=COALESCE(?, project_item_id),
-                    last_synced_hash=?,
+                    last_synced_hash=COALESCE(NULLIF(?, ''), last_synced_hash),
                     remote_updated_at=COALESCE(?, remote_updated_at),
                     local_updated_at=COALESCE(?, local_updated_at),
                     updated=?
