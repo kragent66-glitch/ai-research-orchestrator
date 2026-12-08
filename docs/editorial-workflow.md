@@ -35,7 +35,7 @@ Editorial preferences resolve across four layers (lowest to highest precedence),
 4. `journal` — Target journal preset (`operations-research`, `management-science`, `msom`, `pom`, `general-academic`) or custom journal rules
 5. **Universal integrity invariants (locked)** — Non-overridable rules preserving conclusions, assumptions, proofs, citations, and prohibiting AI-detection evasion or metric gaming
 
-Import an existing Markdown guideline verbatim (preserving exact UTF-8 bytes and SHA-256 hash), or import the bundled reference profile [ACADEMIC_WRITING_STANDARDS.md](../templates/ACADEMIC_WRITING_STANDARDS.md):
+Import an existing Markdown guideline verbatim (preserving exact UTF-8 bytes and SHA-256 hash), or import the bundled reference profile [ACADEMIC_WRITING_STANDARDS.md](../src/research_orchestrator/data/ACADEMIC_WRITING_STANDARDS.md) (shipped inside the installed package; `research editorial standards import --layer researcher --use-reference`):
 
 ```sh
 research editorial init --manuscript paper.tex --companion ecompanion.tex --proof-ledger claims.json --use-reference-standards --journal operations-research

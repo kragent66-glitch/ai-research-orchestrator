@@ -162,6 +162,19 @@ class LifecycleTests(unittest.TestCase):
 
 
 class StandardsLayeringTests(unittest.TestCase):
+    def test_packaged_reference_standards_are_present_and_contain_no_private_markers(self):
+        ref = load_reference_standards_path()
+        self.assertEqual(ref.parent.name, "data")
+        self.assertEqual(ref.parent.parent.name, "research_orchestrator")
+        text = ref.read_text(encoding="utf-8")
+        self.assertTrue(text.startswith("# General Academic Writing and Editorial Standards"))
+        import re
+        for pattern in (r"/Users/", r"/home/", r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", r"https?://"):
+            self.assertIsNone(re.search(pattern, text), pattern)
+        with tempfile.TemporaryDirectory() as tmp:
+            scan = cli_main(["privacy-scan", str(ref.parent)])
+            self.assertEqual(scan, 0)
+
     def test_verbatim_reference_import_layering_and_integrity_safeguards(self):
         with tempfile.TemporaryDirectory() as tmp:
             root, store = _setup_editorial_workspace(tmp, with_git=False)

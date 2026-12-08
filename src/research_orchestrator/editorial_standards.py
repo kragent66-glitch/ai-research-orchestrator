@@ -97,15 +97,11 @@ JOURNAL_PRESETS: dict[str, dict[str, Any]] = {
 
 def load_reference_standards_path() -> Path:
     """Return path to the bundled reference ACADEMIC_WRITING_STANDARDS.md profile."""
-    here = Path(__file__).resolve()
-    candidates = [
-        here.parents[2] / "templates" / "ACADEMIC_WRITING_STANDARDS.md",
-        here.parents[1] / "templates" / "ACADEMIC_WRITING_STANDARDS.md",
-    ]
-    for path in candidates:
-        if path.is_file():
-            return path
-    raise ResearchError("Bundled reference templates/ACADEMIC_WRITING_STANDARDS.md was not found")
+    # Packaged as research_orchestrator/data/ so it ships in wheels and source archives.
+    path = Path(__file__).resolve().parent / "data" / "ACADEMIC_WRITING_STANDARDS.md"
+    if path.is_symlink() or not path.is_file():
+        raise ResearchError("Bundled reference data/ACADEMIC_WRITING_STANDARDS.md was not found in the installed package")
+    return path
 
 
 def _sha256_bytes(data: bytes) -> str:
