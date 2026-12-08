@@ -1179,13 +1179,29 @@ class SchedulerScenarioTests(unittest.TestCase):
         _seed_task(store, "WAKE-1", "Wake on manual release")
         configure_task(store, "WAKE-1", preferred_agents=["claude"], fallback_policy="preferred_only")
 
-        reserve_agent(store, "claude", reserved_by="pi", reason="Short interactive hold", duration_minutes=30)
+        clock = SimulatedClock()
+        reserve_agent(
+            store,
+            "claude",
+            reserved_by="pi",
+            reason="Short interactive hold",
+            duration_minutes=30,
+            now_dt=clock.now,
+        )
         seen: list[str] = []
 
         def ok_claude(r: AgentRunRequest) -> AgentRunResult:
             seen.append("claude")
             (r.cwd / "w.txt").write_text("ok\n", encoding="utf-8")
             return AgentRunResult(outcome=ExecutionOutcome.SUCCESS, exit_code=0, final_output="done")
+
+        released = {"done": False}
+
+        def sleep_and_release(seconds: float) -> None:
+            clock.sleep(seconds)
+            if not released["done"]:
+                released["done"] = True
+                release_reservation(store, target_name="claude", now_dt=clock.now)
 
         sched = AutonomousScheduler(
             store,
@@ -1197,27 +1213,21 @@ class SchedulerScenarioTests(unittest.TestCase):
                 backoff_max_seconds=15,
             ),
             adapter_overrides={"claude": SimulatedAdapter("claude", quota_group="qg-claude", handler=ok_claude)},
-            clock=lambda: datetime.now(timezone.utc),
-            sleep_fn=time.sleep,
+            clock=clock,
+            sleep_fn=sleep_and_release,
             install_signals=False,
+            poll_during_wait=True,
         )
 
-        def _release_soon():
-            time.sleep(0.15)
-            release_reservation(store, target_name="claude")
-
-        t0 = time.monotonic()
-        bg = threading.Thread(target=_release_soon, daemon=True)
-        bg.start()
         rep = sched.run(max_cycles=10)
-        bg.join(timeout=5)
-        elapsed = time.monotonic() - t0
         self.assertEqual(seen, ["claude"])
-        self.assertLess(elapsed, 4.0)
         self.assertEqual(rep["run_status"], "completed")
+        # Woke early after 1 polling slice (1.0s) instead of waiting the full 15s cap / 30m reservation.
+        self.assertEqual(len(clock.sleep_calls), 1)
+        self.assertLessEqual(sum(clock.sleep_calls), 1.0)
 
         # Also verify _wait_for_capacity wakes immediately when quota_group capacity is manually reset.
-        cur = datetime.now(timezone.utc)
+        cur = clock.now
         mark_quota_unavailable(
             store,
             "qg-claude",
@@ -1226,19 +1236,20 @@ class SchedulerScenarioTests(unittest.TestCase):
             error_class="usage_limit",
             now_dt=cur,
         )
+        clock.sleep_calls.clear()
+        reset_done = {"done": False}
 
-        def _reset_soon():
-            time.sleep(0.15)
-            mark_quota_available(store, "qg-claude", now_dt=datetime.now(timezone.utc))
+        def sleep_and_reset(seconds: float) -> None:
+            clock.sleep(seconds)
+            if not reset_done["done"]:
+                reset_done["done"] = True
+                mark_quota_available(store, "qg-claude", now_dt=clock.now)
 
-        t1 = time.monotonic()
-        bg2 = threading.Thread(target=_reset_soon, daemon=True)
-        bg2.start()
+        sched.sleep_fn = sleep_and_reset
         cont, status, reason = sched._wait_for_capacity(cur + timedelta(minutes=20), cur, None)
-        bg2.join(timeout=5)
-        elapsed2 = time.monotonic() - t1
         self.assertEqual((cont, status, reason), (True, None, None))
-        self.assertLess(elapsed2, 4.0)
+        self.assertEqual(len(clock.sleep_calls), 1)
+        self.assertLessEqual(sum(clock.sleep_calls), 1.0)
 
 
 if __name__ == "__main__":

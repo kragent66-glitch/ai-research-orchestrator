@@ -20,6 +20,9 @@ src/
 │   ├── editorial_standards.py# 4-layer writing standards, verbatim Markdown import & locked integrity rules
 │   ├── editorial_analysis.py # 10-dimension assessment, section slicing, preservation diff & PDF check
 │   ├── editorial.py          # Editorial workflow orchestration, baselines, deliverables & acceptance gates
+│   ├── usage_state.py        # Additive usage ledger, quota events, budgets, and opt-in external source state
+│   ├── usage_importers.py    # Authorized opt-in external importers (Claude Code, Codex, Gemini, web exports)
+│   ├── usage_analytics.py    # Usage reports, optimization insights, JSON/CSV export, and local HTML dashboard
 │   ├── reporting.py    # Overnight report synthesis without fabricated quota or completion claims
 │   ├── privacy.py      # Heuristic publication scanner (secrets, user paths, emails, DB companions)
 │   ├── github_state.py # OS file lock (github-sync.lock) and local github_issues association table

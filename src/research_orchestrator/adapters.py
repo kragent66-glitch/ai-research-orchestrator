@@ -94,6 +94,11 @@ class AgentRunResult:
     log_path: str | None = None
     input_tokens: int | None = None
     output_tokens: int | None = None
+    cached_input_tokens: int | None = None
+    reasoning_tokens: int | None = None
+    provider_total_tokens: int | None = None
+    model: str | None = None
+    reasoning_level: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -112,6 +117,11 @@ class AgentRunResult:
             "log_path": redact_sensitive(self.log_path) if self.log_path else None,
             "input_tokens": self.input_tokens,
             "output_tokens": self.output_tokens,
+            "cached_input_tokens": self.cached_input_tokens,
+            "reasoning_tokens": self.reasoning_tokens,
+            "provider_total_tokens": self.provider_total_tokens,
+            "model": self.model,
+            "reasoning_level": self.reasoning_level,
         }
 
 
@@ -384,38 +394,105 @@ def _usage_input_tokens(usage: dict[str, Any]) -> int | None:
     return total
 
 
-def _extract_usage_from_events(events: list[dict[str, Any]]) -> tuple[int | None, int | None]:
-    """Extract provider-reported token counts from structured JSON events; return (None, None) when absent."""
+def _extract_usage_details_from_events(events: list[dict[str, Any]]) -> dict[str, Any]:
+    """Extract rich provider-reported token and model metadata without double counting."""
     total_in = 0
     total_out = 0
-    saw_in = False
-    saw_out = False
+    total_cached = 0
+    total_reas = 0
+    total_prov = 0
+    saw_in = saw_out = saw_cached = saw_reas = saw_prov = False
+    model_seen: str | None = None
+    reasoning_seen: str | None = None
+
+    def _cached_from(usage: dict[str, Any]) -> int | None:
+        c_create = usage.get("cache_creation_input_tokens")
+        c_read = usage.get("cache_read_input_tokens")
+        c_in = usage.get("cached_input_tokens")
+        c_plain = usage.get("cached")
+        vals = [int(v) for v in (c_create, c_read, c_in, c_plain) if isinstance(v, (int, float)) and not isinstance(v, bool)]
+        return sum(vals) if vals else None
+
+    def _reas_from(usage: dict[str, Any]) -> int | None:
+        for k in ("reasoning_output_tokens", "reasoning_tokens", "thoughts"):
+            v = usage.get(k)
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                return int(v)
+        return None
+
+    def _prov_tot_from(usage: dict[str, Any]) -> int | None:
+        for k in ("total_tokens", "total"):
+            v = usage.get(k)
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                return int(v)
+        return None
+
     for ev in events:
         if not isinstance(ev, dict):
             continue
+        if ev.get("model"):
+            model_seen = str(ev["model"])
+        msg = ev.get("message")
+        if isinstance(msg, dict) and msg.get("model"):
+            model_seen = str(msg["model"])
+        if ev.get("reasoning_effort") or ev.get("effort"):
+            reasoning_seen = str(ev.get("reasoning_effort") or ev.get("effort"))
+
         usage = ev.get("usage")
         if not isinstance(usage, dict):
-            msg = ev.get("message")
             if isinstance(msg, dict) and isinstance(msg.get("usage"), dict):
                 usage = msg["usage"]
         if not isinstance(usage, dict):
             continue
         ev_type = str(ev.get("type", "")).casefold()
-        # Prefer terminal result/turn.completed totals when present rather than double counting.
         in_val = _usage_input_tokens(usage)
         out_val = usage.get("output_tokens")
+        out_t = int(out_val) if isinstance(out_val, (int, float)) and not isinstance(out_val, bool) else None
+        cached_t = _cached_from(usage)
+        reas_t = _reas_from(usage)
+        prov_t = _prov_tot_from(usage)
         if ev_type in ("result", "turn.completed"):
-            in_t = in_val
-            out_t = int(out_val) if isinstance(out_val, (int, float)) else None
-            if in_t is not None or out_t is not None:
-                return in_t, out_t
+            if any(v is not None for v in (in_val, out_t, cached_t, reas_t, prov_t)):
+                return {
+                    "input_tokens": in_val,
+                    "output_tokens": out_t,
+                    "cached_input_tokens": cached_t,
+                    "reasoning_tokens": reas_t,
+                    "provider_total_tokens": prov_t,
+                    "model": model_seen,
+                    "reasoning_level": reasoning_seen,
+                }
         if in_val is not None:
             total_in += in_val
             saw_in = True
-        if isinstance(out_val, (int, float)):
-            total_out += int(out_val)
+        if out_t is not None:
+            total_out += out_t
             saw_out = True
-    return (total_in if saw_in else None), (total_out if saw_out else None)
+        if cached_t is not None:
+            total_cached += cached_t
+            saw_cached = True
+        if reas_t is not None:
+            total_reas += reas_t
+            saw_reas = True
+        if prov_t is not None:
+            total_prov += prov_t
+            saw_prov = True
+
+    return {
+        "input_tokens": total_in if saw_in else None,
+        "output_tokens": total_out if saw_out else None,
+        "cached_input_tokens": total_cached if saw_cached else None,
+        "reasoning_tokens": total_reas if saw_reas else None,
+        "provider_total_tokens": total_prov if saw_prov else None,
+        "model": model_seen,
+        "reasoning_level": reasoning_seen,
+    }
+
+
+def _extract_usage_from_events(events: list[dict[str, Any]]) -> tuple[int | None, int | None]:
+    """Extract provider-reported token counts from structured JSON events; return (None, None) when absent."""
+    details = _extract_usage_details_from_events(events)
+    return details["input_tokens"], details["output_tokens"]
 
 
 def _paid_mode_authorized(
@@ -886,7 +963,7 @@ class ClaudeCodeAdapter(AgentAdapter):
             if outcome == ExecutionOutcome.USAGE_LIMIT
             else None
         )
-        in_tokens, out_tokens = _extract_usage_from_events(raw["events"])
+        u_details = _extract_usage_details_from_events(raw["events"])
         err = "" if outcome == ExecutionOutcome.SUCCESS else redact_sensitive(raw["stderr"] or raw["final_output"] or f"exit={raw['exit_code']}")[:500]
         return AgentRunResult(
             outcome=outcome,
@@ -901,8 +978,13 @@ class ClaudeCodeAdapter(AgentAdapter):
             events_count=len(raw["events"]),
             command_redacted=redacted_cmd,
             log_path=str(request.log_path) if request.log_path else None,
-            input_tokens=in_tokens,
-            output_tokens=out_tokens,
+            input_tokens=u_details["input_tokens"],
+            output_tokens=u_details["output_tokens"],
+            cached_input_tokens=u_details["cached_input_tokens"],
+            reasoning_tokens=u_details["reasoning_tokens"],
+            provider_total_tokens=u_details["provider_total_tokens"],
+            model=u_details["model"] or request.model or self.model,
+            reasoning_level=u_details["reasoning_level"],
         )
 
 
@@ -1053,7 +1135,7 @@ class CodexAdapter(AgentAdapter):
         )
         combined_text = "\n".join((raw["final_output"], raw["stdout"], raw["stderr"]))
         reset_at = parse_reset_time(combined_text) if outcome == ExecutionOutcome.USAGE_LIMIT else None
-        in_tokens, out_tokens = _extract_usage_from_events(raw["events"])
+        u_details = _extract_usage_details_from_events(raw["events"])
         err = "" if outcome == ExecutionOutcome.SUCCESS else redact_sensitive(raw["stderr"] or raw["final_output"] or f"exit={raw['exit_code']}")[:500]
         return AgentRunResult(
             outcome=outcome,
@@ -1068,8 +1150,13 @@ class CodexAdapter(AgentAdapter):
             events_count=len(raw["events"]),
             command_redacted=redacted_cmd,
             log_path=str(request.log_path) if request.log_path else None,
-            input_tokens=in_tokens,
-            output_tokens=out_tokens,
+            input_tokens=u_details["input_tokens"],
+            output_tokens=u_details["output_tokens"],
+            cached_input_tokens=u_details["cached_input_tokens"],
+            reasoning_tokens=u_details["reasoning_tokens"],
+            provider_total_tokens=u_details["provider_total_tokens"],
+            model=u_details["model"] or request.model or self.model,
+            reasoning_level=u_details["reasoning_level"],
         )
 
 
@@ -1203,7 +1290,7 @@ class AntigravityAdapter(AgentAdapter):
             provider="antigravity", exit_code=raw["exit_code"], stdout=raw["stdout"],
             stderr=raw["stderr"], events=raw["events"], timed_out=raw["timed_out"],
         )
-        in_tokens, out_tokens = _extract_usage_from_events(raw["events"])
+        u_details = _extract_usage_details_from_events(raw["events"])
         return AgentRunResult(
             outcome=outcome, exit_code=raw["exit_code"], session_id=raw["session_id"],
             summary=redact_sensitive(raw["final_output"][:400]), final_output=raw["final_output"],
@@ -1212,7 +1299,11 @@ class AntigravityAdapter(AgentAdapter):
             billing_mode=preflight.billing_mode, duration_seconds=raw["duration_seconds"],
             events_count=len(raw["events"]), command_redacted=" ".join(shlex.quote(arg) for arg in cmd) + " <stdin:PROMPT>",
             log_path=str(request.log_path) if request.log_path else None,
-            input_tokens=in_tokens, output_tokens=out_tokens,
+            input_tokens=u_details["input_tokens"], output_tokens=u_details["output_tokens"],
+            cached_input_tokens=u_details["cached_input_tokens"], reasoning_tokens=u_details["reasoning_tokens"],
+            provider_total_tokens=u_details["provider_total_tokens"],
+            model=u_details["model"] or request.model or self.model,
+            reasoning_level=u_details["reasoning_level"],
         )
 
 
@@ -1326,7 +1417,7 @@ class GeminiCLIAdapter(AgentAdapter):
             provider="gemini", exit_code=raw["exit_code"], stdout=raw["stdout"],
             stderr=raw["stderr"], events=raw["events"], timed_out=raw["timed_out"],
         )
-        in_tokens, out_tokens = _extract_usage_from_events(raw["events"])
+        u_details = _extract_usage_details_from_events(raw["events"])
         return AgentRunResult(
             outcome=outcome, exit_code=raw["exit_code"], session_id=raw["session_id"],
             summary=redact_sensitive(raw["final_output"][:400]), final_output=raw["final_output"],
@@ -1335,7 +1426,11 @@ class GeminiCLIAdapter(AgentAdapter):
             billing_mode=preflight.billing_mode, duration_seconds=raw["duration_seconds"],
             events_count=len(raw["events"]), command_redacted=" ".join(shlex.quote(arg) for arg in cmd) + " <stdin:PROMPT>",
             log_path=str(request.log_path) if request.log_path else None,
-            input_tokens=in_tokens, output_tokens=out_tokens,
+            input_tokens=u_details["input_tokens"], output_tokens=u_details["output_tokens"],
+            cached_input_tokens=u_details["cached_input_tokens"], reasoning_tokens=u_details["reasoning_tokens"],
+            provider_total_tokens=u_details["provider_total_tokens"],
+            model=u_details["model"] or request.model or self.model,
+            reasoning_level=u_details["reasoning_level"],
         )
 
 

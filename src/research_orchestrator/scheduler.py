@@ -88,6 +88,22 @@ from .supervision import (
 )
 
 
+from .usage_state import evaluate_budgets, infer_work_category, sanitize_project_label
+
+
+def _result_usage_kwargs(result: AgentRunResult, *, context_compacted: bool = False) -> dict[str, Any]:
+    return {
+        "input_tokens": result.input_tokens,
+        "output_tokens": result.output_tokens,
+        "cached_input_tokens": getattr(result, "cached_input_tokens", None),
+        "reasoning_tokens": getattr(result, "reasoning_tokens", None),
+        "provider_total_tokens": getattr(result, "provider_total_tokens", None),
+        "model": getattr(result, "model", None),
+        "reasoning_level": getattr(result, "reasoning_level", None),
+        "context_compacted": context_compacted,
+    }
+
+
 def _inspect_proof_ledgers(directory: Path) -> str | None:
     """Check any standard ResearchProof ledger files present in directory (never modifies them)."""
     candidates = [directory / "claims.json", directory / "proof.json"]
@@ -144,6 +160,7 @@ class AutonomousScheduler:
         clock: Callable[[], datetime] | None = None,
         sleep_fn: Callable[[float], None] | None = None,
         install_signals: bool = True,
+        poll_during_wait: bool | None = None,
     ) -> None:
         self.store = store
         self.policy = policy or ExecutionPolicy()
@@ -151,8 +168,11 @@ class AutonomousScheduler:
         self.clock = clock or (lambda: datetime.now(timezone.utc))
         self.sleep_fn = sleep_fn or time.sleep
         self.install_signals = install_signals
+        self.poll_during_wait = (self.sleep_fn is time.sleep) if poll_during_wait is None else bool(poll_during_wait)
         self.cancel_event = threading.Event()
         self._db_write_lock = threading.RLock()
+        self._last_budget_eval: dict[str, Any] = {"budgets": [], "warnings": [], "exceeded": []}
+        self._run_started_at: str | None = None
 
     def _adapter_for(self, cfg: Mapping[str, Any]) -> AgentAdapter:
         return build_adapter_from_config(cfg, overrides=self.adapter_overrides)
@@ -174,6 +194,10 @@ class AutonomousScheduler:
         configs = seed_default_agents(self.store)
         capacity = get_provider_capacity(self.store, now_dt=now_dt)
         reservations = list_active_reservations(self.store, now_dt=now_dt)
+        budget_eval = evaluate_budgets(self.store, now_dt=now_dt, run_started_at=self._run_started_at)
+        self._last_budget_eval = budget_eval
+        exceeded_pause = [b for b in budget_eval.get("exceeded", []) if b.get("action_on_exceed") == "pause_non_critical"]
+        ws_project = sanitize_project_label(self.store.root.name)
         reserved_agents = {identity(r["target_name"]): r for r in reservations if r["target_kind"] == "agent"}
         reserved_qgroups = {str(r["target_name"]): r for r in reservations if r["target_kind"] == "quota_group"}
         eligible: list[dict[str, Any]] = []
@@ -186,6 +210,25 @@ class AutonomousScheduler:
                 continue
             if self.policy.allowed_agents is not None and identity(name) not in {identity(x) for x in self.policy.allowed_agents}:
                 blocked[name] = {"reason": "excluded_by_run_policy"}
+                continue
+            budget_hit = None
+            for b in exceeded_pause:
+                sk, sv = b["scope_kind"], b["scope_value"]
+                if (
+                    sk == "global"
+                    or (sk == "agent" and identity(sv) == identity(name))
+                    or (sk == "quota_group" and sv == cfg["quota_group"])
+                    or (sk == "project" and sv == ws_project)
+                ):
+                    budget_hit = b
+                    break
+            if budget_hit is not None:
+                blocked[name] = {
+                    "reason": "budget_exceeded",
+                    "budget_id": budget_hit["id"],
+                    "quota_group": cfg["quota_group"],
+                    "detail": f"Usage budget '{budget_hit['id']}' exceeded (action=pause_non_critical); capability requirements are preserved.",
+                }
                 continue
             res = reserved_agents.get(identity(name)) or reserved_qgroups.get(str(cfg["quota_group"]))
             if res is not None:
@@ -451,6 +494,38 @@ class AutonomousScheduler:
         capable = [ag for ag in eligible_agents if self._agent_meets_role_requirements("implement", ag, task_cfg)]
         if not capable:
             return None
+        # Enforce task_type pause_non_critical and block_low_priority budgets without ever relaxing capability requirements.
+        prio = int(task_cfg.get("priority", 50))
+        work_cat = infer_work_category("implement", str(task_cfg.get("task_type", "general")))
+        ws_project = sanitize_project_label(self.store.root.name)
+        for b in self._last_budget_eval.get("exceeded", []):
+            if b.get("action_on_exceed") == "pause_non_critical" and b.get("scope_kind") == "task_type" and b.get("scope_value") == work_cat:
+                return None
+        if prio < 50:
+            low_prio_blocks = [
+                b for b in self._last_budget_eval.get("exceeded", [])
+                if b.get("action_on_exceed") == "block_low_priority"
+            ]
+            if low_prio_blocks:
+                filtered = []
+                for ag in capable:
+                    blocked_by_b = False
+                    for b in low_prio_blocks:
+                        sk, sv = b["scope_kind"], b["scope_value"]
+                        if (
+                            sk == "global"
+                            or (sk == "agent" and identity(sv) == identity(ag["name"]))
+                            or (sk == "quota_group" and sv == ag["quota_group"])
+                            or (sk == "project" and sv == ws_project)
+                            or (sk == "task_type" and sv == work_cat)
+                        ):
+                            blocked_by_b = True
+                            break
+                    if not blocked_by_b:
+                        filtered.append(ag)
+                capable = filtered
+                if not capable:
+                    return None
         preferred = [identity(a) for a in task_cfg.get("preferred_agents", [])]
         req_caps = set(self._required_capabilities_for("implement", task_cfg))
         conserve_math = (
@@ -589,7 +664,7 @@ class AutonomousScheduler:
                 return False, "window_expired", "execution_window_elapsed"
             wait_seconds = min(wait_seconds, remaining)
 
-        if self.sleep_fn is time.sleep:
+        if self.poll_during_wait:
             initial_snap = expected_snap if expected_snap is not None else self._capacity_wake_snapshot(cur_dt)
             slept = 0.0
             while slept < wait_seconds:
@@ -715,6 +790,7 @@ class AutonomousScheduler:
             "planned_reviews": planned_rev,
             "planned_supervisions": planned_sup,
             "blocked_tasks": queue["blocked"],
+            "budget_status": self._last_budget_eval,
         }
 
     def _run_implement_attempt(
@@ -903,7 +979,7 @@ class AutonomousScheduler:
                         estimated_additional_spend=result.estimated_additional_spend_usd,
                         error_summary=result.error_message, review_handoff_id=hid,
                         output_chars=len(result.final_output),
-                        input_tokens=result.input_tokens, output_tokens=result.output_tokens,
+                        **_result_usage_kwargs(result),
                     )
                     return {"task": tid, "outcome": result.outcome.value, "agent": agent_name, "failover": True}
 
@@ -973,7 +1049,7 @@ class AutonomousScheduler:
                         estimated_additional_spend=result.estimated_additional_spend_usd,
                         error_summary=result.error_message, review_handoff_id=hid,
                         output_chars=len(result.final_output),
-                        input_tokens=result.input_tokens, output_tokens=result.output_tokens,
+                        **_result_usage_kwargs(result),
                     )
                     if str(task_cfg.get("fallback_policy", "allow_any_capable")) == "fail_fast":
                         configure_task(
@@ -1047,7 +1123,7 @@ class AutonomousScheduler:
                         estimated_additional_spend=result.estimated_additional_spend_usd,
                         error_summary=reason, review_handoff_id=hid,
                         output_chars=len(result.final_output),
-                        input_tokens=result.input_tokens, output_tokens=result.output_tokens,
+                        **_result_usage_kwargs(result),
                     )
                     return {"task": tid, "outcome": "partial_or_invalid", "agent": agent_name}
 
@@ -1283,7 +1359,7 @@ class AutonomousScheduler:
                         exit_code=result.exit_code, duration_seconds=result.duration_seconds,
                         session_id=result.session_id, error_summary=result.error_message,
                         output_chars=len(result.final_output),
-                        input_tokens=result.input_tokens, output_tokens=result.output_tokens,
+                        **_result_usage_kwargs(result),
                     )
                     if count_task_attempts(self.store, tid, task["revision"], role="review") >= self.policy.max_attempts_per_task:
                         configure_task(
@@ -1524,7 +1600,7 @@ class AutonomousScheduler:
                         exit_code=result.exit_code, duration_seconds=result.duration_seconds,
                         session_id=result.session_id, error_summary=result.error_message,
                         output_chars=len(result.final_output),
-                        input_tokens=result.input_tokens, output_tokens=result.output_tokens,
+                        **_result_usage_kwargs(result),
                     )
                     if count_task_attempts(self.store, tid, task["revision"], role="supervise") >= self.policy.max_attempts_per_task:
                         configure_task(
@@ -1611,6 +1687,7 @@ class AutonomousScheduler:
     ) -> dict[str, Any]:
         """Execute eligible autonomous work deterministically within time and budget bounds."""
         start_dt = self.clock()
+        self._run_started_at = iso_utc(start_dt)
         deadlines: list[datetime] = []
         if max_hours is not None:
             deadlines.append(start_dt + timedelta(hours=max_hours))
