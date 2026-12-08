@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "claims": [
+    {
+      "id": "ED-C1",
+      "statement": "Threshold heuristic achieves 2.54% gap in Low Load and 4.24% gap in High Load across 40 synthetic instances.",
+      "evidence": ["evidence/result_summary.txt"],
+      "reviews": []
+    }
+  ]
+}

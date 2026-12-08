@@ -16,6 +16,10 @@ src/
 │   ├── checkpoint.py   # Machine-evidence vs AI-report checkpoint extraction and verification prompts
 │   ├── supervision.py  # Read-only AI supervisor prompt & fail-closed decision parser
 │   ├── scheduler.py    # Capability-aware scheduling, failover, delegated acceptance, bounded review loop
+│   ├── editorial_state.py    # Additive lifecycle phases & editorial pass SQLite tables
+│   ├── editorial_standards.py# 4-layer writing standards, verbatim Markdown import & locked integrity rules
+│   ├── editorial_analysis.py # 10-dimension assessment, section slicing, preservation diff & PDF check
+│   ├── editorial.py          # Editorial workflow orchestration, baselines, deliverables & acceptance gates
 │   ├── reporting.py    # Overnight report synthesis without fabricated quota or completion claims
 │   ├── privacy.py      # Heuristic publication scanner (secrets, user paths, emails, DB companions)
 │   ├── github_state.py # OS file lock (github-sync.lock) and local github_issues association table

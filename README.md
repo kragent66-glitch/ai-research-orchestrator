@@ -75,6 +75,7 @@ The task is now `approved`. This is a record of the supplied decisions, not auto
 | `proof` | Access bundled ResearchProof claim/evidence audit and review recording |
 | `privacy-scan` | Flag likely secrets, local account details, private files and custom terms |
 | `agents`, `queue`, `run`, `overnight-report` | *(0.3.0.dev0)* Subscription-preflighted autonomous scheduling, failover, worktree isolation, and reporting |
+| `lifecycle`, `editorial` | *(feature)* Persistent 7-phase lifecycle, 4-layer writing standards, 10-dimension assessment, preservation checks, and 9-deliverable reports ([Editorial workflow](docs/editorial-workflow.md)) |
 
 The `--root` global argument goes before the subcommand. `research proof` is an exception: it uses explicit ledger paths and must be the first subcommand. `status`, `resume`, `weekly-report`, and `privacy-scan` support `--format json` for other local tools. `history` emits JSON.
 
