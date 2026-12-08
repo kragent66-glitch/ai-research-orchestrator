@@ -467,14 +467,14 @@ class MigrationCompatibilityAndCLITests(unittest.TestCase):
             store.create("OLD-1", "Pre-existing task", "legacy", "Keep intact", "Review pass")
             store.prompt("OLD-1", "Original prompt", "author")
 
-            with sqlite3.connect(store.path) as db:
+            with contextlib.closing(sqlite3.connect(store.path)) as db:
                 self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 1)
 
             init_editorial(store, manuscript_path="manuscript.tex", project="legacy")
             ass = run_assessment(store, project="legacy")
             self.assertEqual(len(ass["dimensions"]), 10)
 
-            with sqlite3.connect(store.path) as db:
+            with contextlib.closing(sqlite3.connect(store.path)) as db:
                 self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 1)
             self.assertEqual([t["id"] for t in store.status()], ["OLD-1"])
 
