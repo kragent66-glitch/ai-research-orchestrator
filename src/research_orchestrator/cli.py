@@ -62,6 +62,29 @@ from .runtime_state import (
 )
 from .scheduler import AutonomousScheduler
 from .store import ResearchError, Store, read_json
+from .usage_analytics import (
+    export_usage_csv,
+    export_usage_json,
+    format_usage_summary,
+    serve_usage_dashboard,
+    usage_optimization_report,
+    usage_summary_report,
+    write_usage_dashboard,
+)
+from .usage_importers import SUPPORTED_EXTERNAL_SOURCES, import_external_usage, probe_external_sources
+from .usage_state import (
+    VALID_BUDGET_ACTIONS,
+    VALID_BUDGET_PERIODS,
+    VALID_BUDGET_SCOPES,
+    VALID_TOKEN_ACCURACY,
+    VALID_WORK_CATEGORIES,
+    configure_import_source,
+    evaluate_budgets,
+    list_usage_budgets,
+    record_usage_event,
+    remove_usage_budget,
+    set_usage_budget,
+)
 
 
 def output(data):
@@ -299,6 +322,7 @@ def parser():
 
     _register_lifecycle_parser(sub)
     _register_editorial_parser(sub)
+    _register_usage_parser(sub)
 
     sub.add_parser("proof", help="Run bundled ResearchProof (see research proof --help)", add_help=False)
     return p
@@ -432,6 +456,101 @@ def _register_editorial_parser(sub) -> None:
     c.add_argument("--return-to-scientific", action="store_true")
     c.add_argument("--researcher")
     c.add_argument("--format", choices=("text", "json"), default="text")
+
+
+def _register_usage_parser(sub) -> None:
+    u = sub.add_parser("usage", help="Usage analytics, external imports, budgets, optimization, and local dashboard")
+    us = u.add_subparsers(dest="action", required=True)
+
+    c = us.add_parser("summary", help="Summarize AI usage by provider, model, project, task, and research category")
+    c.add_argument("--period", choices=("daily", "weekly", "monthly", "custom", "historical"), default="historical")
+    c.add_argument("--since")
+    c.add_argument("--until")
+    c.add_argument("--project")
+    c.add_argument("--format", choices=("text", "json"), default="text")
+
+    src = us.add_parser("sources", help="Inspect or explicitly enable/disable external usage import sources")
+    ss = src.add_subparsers(dest="source_action", required=True)
+    c = ss.add_parser("list")
+    c.add_argument("--format", choices=("text", "json"), default="text")
+    c = ss.add_parser("enable")
+    c.add_argument("source", choices=sorted(SUPPORTED_EXTERNAL_SOURCES.keys()))
+    c.add_argument("--path")
+    c.add_argument("--project")
+    c.add_argument("--format", choices=("text", "json"), default="text")
+    c = ss.add_parser("disable")
+    c.add_argument("source", choices=sorted(SUPPORTED_EXTERNAL_SOURCES.keys()))
+    c.add_argument("--format", choices=("text", "json"), default="text")
+
+    c = us.add_parser("import", help="Import authorized external usage logs or official exports")
+    c.add_argument("--source", required=True, choices=sorted(list(SUPPORTED_EXTERNAL_SOURCES.keys()) + ["manual"]))
+    c.add_argument("--path")
+    c.add_argument("--project")
+    c.add_argument("--estimate-tokens", action="store_true", help="For web exports without tokens, compute clearly labeled chars/4 estimates")
+    c.add_argument("--allow-external", action="store_true", help="Explicitly authorize this import without pre-enabling the source")
+    c.add_argument("--format", choices=("text", "json"), default="json")
+
+    c = us.add_parser("export", help="Export sanitized usage analytics to JSON or CSV")
+    c.add_argument("--format", choices=("json", "csv"), required=True)
+    c.add_argument("--output", required=True)
+    c.add_argument("--period", choices=("daily", "weekly", "monthly", "custom", "historical"), default="historical")
+    c.add_argument("--since")
+    c.add_argument("--until")
+    c.add_argument("--project")
+
+    c = us.add_parser("dashboard", help="Generate or serve the local-first HTML usage dashboard")
+    c.add_argument("--output", help="Write static self-contained HTML dashboard to this path")
+    c.add_argument("--serve", action="store_true", help="Serve dashboard locally on 127.0.0.1")
+    c.add_argument("--host", default="127.0.0.1")
+    c.add_argument("--port", type=int, default=8765)
+    c.add_argument("--period", choices=("daily", "weekly", "monthly", "custom", "historical"), default="historical")
+    c.add_argument("--since")
+    c.add_argument("--until")
+    c.add_argument("--project")
+
+    b = us.add_parser("budget", help="Configure or inspect token, request, and execution-time budgets")
+    bs = b.add_subparsers(dest="budget_action", required=True)
+    c = bs.add_parser("list")
+    c.add_argument("--format", choices=("text", "json"), default="text")
+    c = bs.add_parser("check")
+    c.add_argument("--format", choices=("text", "json"), default="json")
+    c = bs.add_parser("set")
+    c.add_argument("--scope", required=True, choices=VALID_BUDGET_SCOPES)
+    c.add_argument("--value", default="*")
+    c.add_argument("--period", choices=VALID_BUDGET_PERIODS, default="daily")
+    c.add_argument("--max-tokens", type=int)
+    c.add_argument("--max-requests", type=int)
+    c.add_argument("--max-duration-seconds", type=float)
+    c.add_argument("--warn-ratio", type=float, default=0.8)
+    c.add_argument("--action", dest="exceed_action", choices=VALID_BUDGET_ACTIONS, default="warn")
+    c.add_argument("--format", choices=("text", "json"), default="json")
+    c = bs.add_parser("remove")
+    c.add_argument("budget_id")
+
+    c = us.add_parser("optimize", help="Analyze redundant reviews, compaction efficiency, math capacity preservation, and utilization")
+    c.add_argument("--period", choices=("daily", "weekly", "monthly", "custom", "historical"), default="historical")
+    c.add_argument("--since")
+    c.add_argument("--until")
+    c.add_argument("--format", choices=("text", "json"), default="json")
+
+    c = us.add_parser("record", help="Manually record an external or offline usage entry")
+    c.add_argument("--provider", required=True)
+    c.add_argument("--platform", default="external")
+    c.add_argument("--model")
+    c.add_argument("--reasoning-level")
+    c.add_argument("--project")
+    c.add_argument("--task")
+    c.add_argument("--work-category", choices=VALID_WORK_CATEGORIES, default="general")
+    c.add_argument("--input-tokens", type=int)
+    c.add_argument("--output-tokens", type=int)
+    c.add_argument("--cached-input-tokens", type=int)
+    c.add_argument("--reasoning-tokens", type=int)
+    c.add_argument("--requests", type=int, default=1)
+    c.add_argument("--duration-seconds", type=float)
+    c.add_argument("--accuracy", choices=VALID_TOKEN_ACCURACY, default="manual_reported")
+    c.add_argument("--estimation-method", default="")
+    c.add_argument("--dedupe-key")
+    c.add_argument("--format", choices=("text", "json"), default="json")
 
 
 def _split_csv(value: str | None) -> list[str] | None:
@@ -756,6 +875,8 @@ def main(argv=None):
             _handle_lifecycle(s, args)
         elif args.command == "editorial":
             _handle_editorial(s, args)
+        elif args.command == "usage":
+            _handle_usage(s, args)
         elif args.command == "proof":
             raise ResearchError("Use research proof as the first subcommand; provide explicit ledger paths")
         return 0
@@ -935,3 +1056,118 @@ def _handle_editorial(s: Store, args) -> None:
             researcher=args.researcher,
         )
         output(res) if args.format == "json" else print(f"Flagged scientific concern -> created task {res['scientific_task_id']}")
+
+
+def _handle_usage(s: Store, args) -> None:
+    if args.action == "summary":
+        rep = usage_summary_report(s, period=args.period, since=args.since, until=args.until, project=args.project)
+        output(rep) if args.format == "json" else print(format_usage_summary(rep))
+    elif args.action == "sources":
+        if args.source_action == "list":
+            rows = probe_external_sources(s)
+            if args.format == "json":
+                output(rows)
+            else:
+                for r in rows:
+                    state = "enabled" if r["enabled"] else "disabled"
+                    avail = "local_found" if r["local_default_available"] else "manual_path"
+                    print(f"{r['source']} [{state}] provider={r['provider']} platform={r['platform']} ({avail}) accuracy={r['expected_accuracy']}")
+        elif args.source_action == "enable":
+            res = configure_import_source(s, args.source, enabled=True, source_path=args.path, default_project=args.project)
+            output(res) if args.format == "json" else print(f"Enabled external usage source: {res['source_name']}")
+        elif args.source_action == "disable":
+            res = configure_import_source(s, args.source, enabled=False)
+            output(res) if args.format == "json" else print(f"Disabled external usage source: {res['source_name']}")
+    elif args.action == "import":
+        res = import_external_usage(
+            s,
+            args.source,
+            path=args.path,
+            project=args.project,
+            estimate_tokens=args.estimate_tokens,
+            allow_external=args.allow_external,
+        )
+        if args.format == "json":
+            output(res)
+        else:
+            print(f"Imported {res.get('imported', 0)} record(s) from {res['source']} (duplicates={res.get('skipped_duplicate', 0)}, orchestrator_overlap={res.get('skipped_orchestrator_overlap', 0)})")
+    elif args.action == "export":
+        if args.format == "json":
+            rep = usage_summary_report(s, period=args.period, since=args.since, until=args.until, project=args.project)
+            dest = export_usage_json(rep, args.output)
+            print(f"Exported JSON usage summary to {dest}")
+        else:
+            dest, count = export_usage_csv(s, args.output, period=args.period, since=args.since, until=args.until, project=args.project)
+            print(f"Exported {count} CSV usage record(s) to {dest}")
+    elif args.action == "dashboard":
+        if args.serve:
+            print(f"Serving local usage dashboard on http://{args.host}:{args.port} (Ctrl+C to stop)")
+            serve_usage_dashboard(s, host=args.host, port=args.port, period=args.period)
+        else:
+            dest = args.output or str(s.directory / "usage-dashboard.html")
+            written = write_usage_dashboard(s, dest, period=args.period, since=args.since, until=args.until, project=args.project)
+            print(f"Wrote local usage dashboard to {written}")
+    elif args.action == "budget":
+        if args.budget_action == "list":
+            rows = list_usage_budgets(s)
+            if args.format == "json":
+                output(rows)
+            else:
+                for b in rows:
+                    print(f"{b['id']} scope={b['scope_kind']}:{b['scope_value']} period={b['period']} max_tok={b['max_tokens']} max_req={b['max_requests']} max_dur={b['max_duration_seconds']} action={b['action_on_exceed']}")
+                if not rows:
+                    print("No usage budgets configured.")
+        elif args.budget_action == "check":
+            res = evaluate_budgets(s)
+            output(res) if args.format == "json" else print(f"Budgets: {len(res['budgets'])} | Warnings: {len(res['warnings'])} | Exceeded: {len(res['exceeded'])}")
+        elif args.budget_action == "set":
+            res = set_usage_budget(
+                s,
+                scope_kind=args.scope,
+                scope_value=args.value,
+                period=args.period,
+                max_tokens=args.max_tokens,
+                max_requests=args.max_requests,
+                max_duration_seconds=args.max_duration_seconds,
+                warn_threshold_ratio=args.warn_ratio,
+                action_on_exceed=args.exceed_action,
+            )
+            output(res) if args.format == "json" else print(f"Configured budget {res['id']}")
+        elif args.budget_action == "remove":
+            removed = remove_usage_budget(s, args.budget_id)
+            print(f"Removed {removed} budget(s)")
+    elif args.action == "optimize":
+        rep = usage_optimization_report(s, period=args.period, since=args.since, until=args.until)
+        if args.format == "json":
+            output(rep)
+        else:
+            print("Usage Optimization Recommendations:")
+            for rec in rep["recommendations"]:
+                print(f"  - {rec}")
+    elif args.action == "record":
+        import uuid as _uuid
+        dkey = args.dedupe_key or f"manual:{_uuid.uuid4().hex[:12]}"
+        res = record_usage_event(
+            s,
+            dedupe_key=dkey,
+            source_category="external",
+            source_name="manual",
+            provider=args.provider,
+            platform=args.platform,
+            model=args.model,
+            reasoning_level=args.reasoning_level,
+            project=args.project,
+            task=args.task,
+            role="external",
+            work_category=args.work_category,
+            input_tokens=args.input_tokens,
+            output_tokens=args.output_tokens,
+            cached_input_tokens=args.cached_input_tokens,
+            reasoning_tokens=args.reasoning_tokens,
+            token_accuracy=args.accuracy,
+            estimation_method=args.estimation_method,
+            requests_count=args.requests,
+            duration_seconds=args.duration_seconds,
+            spend_verification="unknown",
+        )
+        output(res) if args.format == "json" else print(f"Recorded manual usage entry: {res.get('id') or res.get('skipped_reason')}")

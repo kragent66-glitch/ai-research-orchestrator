@@ -25,6 +25,7 @@ from .policy import (
     redact_sensitive,
 )
 from .store import ResearchError, Store, identity, now, task_id, timestamp
+from .usage_state import ensure_usage_schema, record_attempt_usage, record_quota_event
 
 
 RUNTIME_SCHEMA = """
@@ -240,6 +241,7 @@ def ensure_runtime_schema(db: sqlite3.Connection) -> None:
     _ensure_table_columns(db, "task_settings", _TASK_SETTINGS_MIGRATIONS)
     _ensure_table_columns(db, "provider_capacity", _PROVIDER_CAPACITY_MIGRATIONS)
     _ensure_table_columns(db, "execution_attempts", _EXECUTION_ATTEMPTS_MIGRATIONS)
+    ensure_usage_schema(db)
     if not db.execute("SELECT 1 FROM run_controls WHERE id=1").fetchone():
         db.execute(
             "INSERT INTO run_controls(id, state, requested_at, reason) VALUES(1, 'running', ?, '')",
@@ -787,6 +789,15 @@ def mark_quota_unavailable(
             (quota_group, status, redact_sensitive(reason)[:500], until_iso, failures, error_class, ts, ts),
         )
         saved = dict(db.execute("SELECT * FROM provider_capacity WHERE quota_group=?", (quota_group,)).fetchone())
+    ev_type = "auth_required" if error_class == "auth_required" else "exhausted"
+    record_quota_event(
+        store,
+        quota_group,
+        ev_type,
+        observed_reset_at=saved.get("unavailable_until"),
+        reason=reason,
+        created=ts,
+    )
     return saved
 
 
@@ -823,6 +834,8 @@ def mark_quota_available(
                 recovery_count=excluded.recovery_count""",
             (quota_group, ts, ts, ts if recovered else None, new_recovery_count),
         )
+    if recovered:
+        record_quota_event(store, quota_group, "recovered", reason="Quota group marked available", created=ts)
 
 
 def get_provider_capacity(store: Store, *, now_dt: datetime | None = None) -> dict[str, dict[str, Any]]:
@@ -855,7 +868,10 @@ def get_provider_capacity(store: Store, *, now_dt: datetime | None = None) -> di
                 item["updated"] = ts
                 item["recovered_just_now"] = True
             out[item["quota_group"]] = item
-        return out
+    for qg, info in out.items():
+        if info.get("recovered_just_now"):
+            record_quota_event(store, qg, "recovered", reason="Cooldown expired", created=info["last_recovered_at"])
+    return out
 
 
 def reserve_agent(
@@ -903,6 +919,15 @@ def reserve_agent(
         )
         row = dict(db.execute("SELECT * FROM agent_reservations WHERE id=?", (rid,)).fetchone())
     row["active"] = bool(row["active"])
+    record_quota_event(
+        store,
+        clean_target,
+        "reserved",
+        agent=clean_target if target_kind == "agent" else None,
+        observed_reset_at=until_iso,
+        reason=clean_reason,
+        created=created_ts,
+    )
     return row
 
 
@@ -1121,20 +1146,36 @@ def record_attempt_finish(
     output_chars: int = 0,
     input_tokens: int | None = None,
     output_tokens: int | None = None,
+    cached_input_tokens: int | None = None,
+    reasoning_tokens: int | None = None,
+    provider_total_tokens: int | None = None,
+    model: str | None = None,
+    reasoning_level: str | None = None,
+    platform: str = "orchestrator_cli",
+    context_compacted: bool = False,
 ) -> None:
+    ended_ts = now()
+    attempt_row: dict[str, Any] | None = None
+    task_type: str | None = None
     with store.transaction() as db:
         ensure_runtime_schema(db)
+        has_tokens = any(
+            v is not None
+            for v in (input_tokens, output_tokens, cached_input_tokens, reasoning_tokens, provider_total_tokens)
+        )
         db.execute(
             """UPDATE execution_attempts SET
                 status=?, outcome=?, exit_code=?, ended_at=?, duration_seconds=?,
                 session_id=COALESCE(?, session_id), end_commit=?, estimated_additional_spend=?,
-                error_summary=?, review_handoff_id=?, output_chars=?, input_tokens=?, output_tokens=?
+                error_summary=?, review_handoff_id=?, output_chars=?, input_tokens=?, output_tokens=?,
+                cached_input_tokens=?, reasoning_tokens=?, provider_total_tokens=?,
+                model=?, reasoning_level=?, platform=?, token_accuracy=?, context_compacted=?
                WHERE id=?""",
             (
                 status,
                 outcome,
                 exit_code,
-                now(),
+                ended_ts,
                 round(float(duration_seconds), 3),
                 session_id,
                 end_commit,
@@ -1144,8 +1185,49 @@ def record_attempt_finish(
                 int(output_chars),
                 int(input_tokens) if input_tokens is not None else None,
                 int(output_tokens) if output_tokens is not None else None,
+                int(cached_input_tokens) if cached_input_tokens is not None else None,
+                int(reasoning_tokens) if reasoning_tokens is not None else None,
+                int(provider_total_tokens) if provider_total_tokens is not None else None,
+                model,
+                reasoning_level,
+                platform,
+                "provider_measured" if has_tokens else "unavailable",
+                1 if context_compacted else 0,
                 attempt_id,
             ),
+        )
+        row = db.execute("SELECT * FROM execution_attempts WHERE id=?", (attempt_id,)).fetchone()
+        if row is not None:
+            attempt_row = dict(row)
+            ts_row = db.execute("SELECT task_type FROM task_settings WHERE task=?", (attempt_row["task"],)).fetchone()
+            task_type = ts_row["task_type"] if ts_row else None
+    if attempt_row is not None:
+        record_attempt_usage(
+            store,
+            attempt_id=attempt_id,
+            task=attempt_row["task"],
+            role=attempt_row["role"],
+            agent=attempt_row["agent"],
+            quota_group=attempt_row["quota_group"],
+            session_id=attempt_row.get("session_id"),
+            model=model,
+            reasoning_level=reasoning_level,
+            platform=platform,
+            task_type=task_type,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            cached_input_tokens=cached_input_tokens,
+            reasoning_tokens=reasoning_tokens,
+            provider_total_tokens=provider_total_tokens,
+            duration_seconds=duration_seconds,
+            prompt_chars=attempt_row.get("prompt_chars"),
+            output_chars=output_chars,
+            session_reused=bool(attempt_row.get("session_reused")),
+            context_compacted=context_compacted,
+            billing_mode=attempt_row.get("billing_mode") or "subscription",
+            estimated_additional_spend=estimated_additional_spend,
+            recorded_at=ended_ts,
+            outcome=outcome,
         )
 
 
