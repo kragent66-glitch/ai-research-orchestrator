@@ -1,22 +1,24 @@
 """Configurable academic GitHub Issues & Projects V2 dashboard integration.
 
 Extends github_sync.py and github_state.py with:
+- Genuine GitHub Projects V2 support: schema inspection, existing board membership
+  preservation, and bidirectional custom field sync (single-select, text, number, date)
+- Non-destructive issue description splicing (preserves existing human-written issue
+  descriptions and titles) and optional project-fields-only mode
 - Configurable export permission levels (opaque_aliases default)
 - Field-level ownership (e.g., GitHub owns priority/due, Orchestrator owns execution/verification)
-- Conflict, stale-record, deleted-item, concurrent-writer, and identity-mismatch detection
+- Conflict, stale-record, deleted-item, archived-item, concurrent-writer, and identity-mismatch detection
 - Strict coexistence filtering ignoring teaching/grants/service/admin/conference items
 - Preview-and-approve SHA-256 digests and untrusted-input isolation for imported issues
 """
 from __future__ import annotations
 
-import hashlib
-import json
 import re
 from typing import Any, Mapping
 import uuid
 
 from .github_state import sync_writer
-from .github_sync import GitHub, canonical, digest, need
+from .github_sync import GitHub, digest, need
 from .policy import redact_sensitive
 from .portfolio import inspect_registered_project
 from .portfolio_state import (
@@ -61,10 +63,79 @@ EXPORT_LEVEL_RANK = {lvl: idx for idx, lvl in enumerate(VALID_EXPORT_LEVELS)}
 _ALIAS_RE = re.compile(r"^[0-9a-f]{32}$")
 _HTTPS_URL_RE = re.compile(r"^https://[^\s<>\"']{4,500}$")
 _DASHBOARD_MARKER_PREFIX = "<!-- aro-dashboard:"
+_ANY_MARKER_RE = re.compile(r"<!-- aro-dashboard:([0-9a-f]{32})(?::start)? -->")
+_PRIORITY_LABEL_MAP = {"urgent": 95, "critical": 95, "high": 80, "medium": 50, "normal": 50, "low": 20}
 
 
 def dashboard_marker(alias: str) -> str:
     return f"{_DASHBOARD_MARKER_PREFIX}{alias} -->"
+
+
+def managed_block_start(alias: str) -> str:
+    return f"{_DASHBOARD_MARKER_PREFIX}{alias}:start -->"
+
+
+def managed_block_end(alias: str) -> str:
+    return f"{_DASHBOARD_MARKER_PREFIX}{alias}:end -->"
+
+
+def splice_managed_block(existing_body: str | None, alias: str, managed_block: str) -> str:
+    """Update ONLY the delimited managed block, preserving all human-written issue description text."""
+    current = existing_body or ""
+    start_tok = managed_block_start(alias)
+    end_tok = managed_block_end(alias)
+    s_idx = current.find(start_tok)
+    e_idx = current.find(end_tok, s_idx + len(start_tok)) if s_idx != -1 else -1
+    if s_idx != -1 and e_idx == -1:
+        raise ResearchError(f"Malformed managed dashboard block for alias {alias}: missing closing marker")
+    if s_idx == -1 and end_tok in current:
+        raise ResearchError(f"Malformed managed dashboard block for alias {alias}: orphaned closing marker")
+    if s_idx != -1 and e_idx != -1:
+        before = current[:s_idx]
+        after = current[e_idx + len(end_tok):]
+        return before + managed_block + after
+
+    # Legacy Orchestrator-only body created before delimited blocks: replace only if no trailing human notes.
+    stripped = current.strip()
+    if not stripped:
+        return managed_block
+    if stripped.startswith(dashboard_marker(alias)) and stripped.endswith("remain local."):
+        return managed_block
+
+    # Pre-existing human-written description: preserve verbatim and append delimited managed block.
+    return current.rstrip() + "\n\n" + managed_block
+
+
+def _validate_project_config(project_v2: Mapping[str, Any]) -> dict[str, Any]:
+    need(isinstance(project_v2, Mapping), "Invalid ProjectV2 configuration")
+    pid = project_v2.get("id")
+    need(isinstance(pid, str) and bool(pid.strip()), "ProjectV2 config requires a non-empty 'id'")
+    cat_field = str(project_v2.get("category_field") or "").strip() or None
+    status_field = str(project_v2.get("status_field") or "").strip() or None
+    status_options_raw = project_v2.get("status_options") or {}
+    need(isinstance(status_options_raw, Mapping), "project.status_options must be an object")
+    status_options = {str(k): str(v) for k, v in status_options_raw.items() if str(v).strip()}
+
+    fields_raw = project_v2.get("fields") or {}
+    need(isinstance(fields_raw, Mapping), "project.fields must be an object")
+    clean_fields: dict[str, dict[str, str]] = {}
+    for logical_key, spec in fields_raw.items():
+        if isinstance(spec, str) and spec.strip():
+            clean_fields[str(logical_key)] = {"name": spec.strip(), "type": "auto"}
+        elif isinstance(spec, Mapping) and str(spec.get("name") or "").strip():
+            ftype = str(spec.get("type") or "auto").strip().casefold()
+            need(ftype in ("auto", "text", "number", "date", "single_select"), f"Unsupported field type for '{logical_key}': {ftype}")
+            clean_fields[str(logical_key)] = {"name": str(spec["name"]).strip(), "type": ftype}
+        else:
+            raise ResearchError(f"Invalid ProjectV2 field mapping for '{logical_key}'")
+
+    return {
+        "id": pid.strip(),
+        "category_field": cat_field,
+        "status_field": status_field,
+        "status_options": status_options,
+        "fields": clean_fields,
+    }
 
 
 def validate_dashboard_config(raw: Mapping[str, Any]) -> dict[str, Any]:
@@ -79,7 +150,7 @@ def validate_dashboard_config(raw: Mapping[str, Any]) -> dict[str, Any]:
     need(repo in clean_allowed, "Configured repository must be explicitly listed in allowed_repositories")
 
     allow_public = raw.get("allow_public", False)
-    need(type(allow_public) is bool, "allow_public must be a boolean")
+    need(type(allow_public) is bool, "allow_public must be boolean")
 
     export_level = str(raw.get("export_level", "opaque_aliases")).strip()
     need(export_level in VALID_EXPORT_LEVELS, f"Unsupported export_level: {export_level}")
@@ -93,6 +164,8 @@ def validate_dashboard_config(raw: Mapping[str, Any]) -> dict[str, Any]:
 
     sync_mode = str(raw.get("sync_mode", "manual")).strip()
     need(sync_mode in VALID_SYNC_MODES, f"Unsupported sync_mode: {sync_mode}")
+
+    project_fields_only = bool(raw.get("project_fields_only", False))
 
     ownership_raw = raw.get("field_ownership") or {}
     need(isinstance(ownership_raw, Mapping), "field_ownership must be an object")
@@ -120,7 +193,6 @@ def validate_dashboard_config(raw: Mapping[str, Any]) -> dict[str, Any]:
     if import_target_project is not None:
         import_target_project = validate_project_id(str(import_target_project))
 
-    # Explicit task bindings: list of {project_id, task_id, alias, issue_number?, authorize_title?, deliverable_urls?}
     bindings_raw = raw.get("task_bindings") or []
     need(isinstance(bindings_raw, list), "task_bindings must be a list")
     bindings: list[dict[str, Any]] = []
@@ -145,13 +217,13 @@ def validate_dashboard_config(raw: Mapping[str, Any]) -> dict[str, Any]:
                 "alias": alias,
                 "issue_number": int(b["issue_number"]) if b.get("issue_number") is not None else None,
                 "authorize_title": bool(b.get("authorize_title", False)),
+                "manage_issue_title": bool(b.get("manage_issue_title", False)),
+                "project_fields_only": bool(b.get("project_fields_only", project_fields_only)),
                 "deliverable_urls": urls,
             }
         )
 
-    project_v2 = raw.get("project")
-    if project_v2 is not None:
-        need(isinstance(project_v2, Mapping) and isinstance(project_v2.get("id"), str) and project_v2["id"].strip(), "Invalid ProjectV2 configuration")
+    project_v2 = _validate_project_config(raw["project"]) if raw.get("project") is not None else None
 
     return {
         "repository": repo,
@@ -160,6 +232,7 @@ def validate_dashboard_config(raw: Mapping[str, Any]) -> dict[str, Any]:
         "export_level": export_level,
         "public_approved_fields": sorted(set(public_approved_fields)),
         "sync_mode": sync_mode,
+        "project_fields_only": project_fields_only,
         "field_ownership": field_ownership,
         "research_scope": {
             "required_labels": req_labels,
@@ -170,12 +243,28 @@ def validate_dashboard_config(raw: Mapping[str, Any]) -> dict[str, Any]:
         "import_authorized": import_authorized,
         "import_target_project": import_target_project,
         "task_bindings": bindings,
-        "project": dict(project_v2) if project_v2 is not None else None,
+        "project": project_v2,
     }
 
 
-def is_research_scoped_issue(issue: Mapping[str, Any], scope: Mapping[str, Any]) -> tuple[bool, str]:
-    """Return (True, 'research') iff an issue belongs to authorized research scope (B8).
+def _extract_project_category(project_item: Mapping[str, Any] | None, category_field: str | None) -> str:
+    if not project_item or not category_field:
+        return ""
+    val = (project_item.get("fields") or {}).get(category_field)
+    if isinstance(val, Mapping):
+        return str(val.get("name") or "").strip().casefold()
+    if isinstance(val, str):
+        return val.strip().casefold()
+    return ""
+
+
+def is_research_scoped_issue(
+    issue: Mapping[str, Any],
+    scope: Mapping[str, Any],
+    *,
+    project_category: str = "",
+) -> tuple[bool, str]:
+    """Return (True, 'research') iff an issue/project item belongs to authorized research scope (B8).
 
     Strictly excludes teaching, grants, service, administrative, and conference items.
     """
@@ -192,7 +281,7 @@ def is_research_scoped_issue(issue: Mapping[str, Any], scope: Mapping[str, Any])
     if hit_excl:
         return False, f"excluded_label:{sorted(hit_excl)[0]}"
 
-    category = str(issue.get("category") or "").strip().casefold()
+    category = (project_category or str(issue.get("category") or "")).strip().casefold()
     excl_cats = set(scope.get("excluded_categories") or ())
     if category and category in excl_cats:
         return False, f"excluded_category:{category}"
@@ -206,6 +295,53 @@ def is_research_scoped_issue(issue: Mapping[str, Any], scope: Mapping[str, Any])
     return True, "research"
 
 
+def _field_permitted(
+    field_name: str,
+    min_level: str,
+    export_level: str,
+    is_public_destination: bool,
+    public_approved_fields: list[str],
+) -> bool:
+    if EXPORT_LEVEL_RANK[export_level] < EXPORT_LEVEL_RANK[min_level]:
+        return False
+    if is_public_destination and min_level != "opaque_aliases":
+        return field_name in set(public_approved_fields)
+    return True
+
+
+def _compute_structured_status_fields(
+    task_info: Mapping[str, Any],
+    project_snapshot: Mapping[str, Any],
+) -> dict[str, Any]:
+    ed = project_snapshot.get("editorial", {})
+    ed_stage = (
+        "in_progress"
+        if ed.get("in_progress")
+        else ("awaiting_verification" if ed.get("awaiting_verification") else ("ready" if ed.get("ready_for_editorial") else "none"))
+    )
+    revs = task_info.get("review_decisions") or []
+    ver_status = (
+        "human_approved"
+        if task_info["status"] == "approved"
+        else ("ai_reviewed_pass" if (revs and all(d == "pass" for d in revs)) else "unverified")
+    )
+    human_req = any(
+        d.get("task_id") == task_info.get("task_id")
+        for d in project_snapshot.get("researcher_decisions_required", [])
+    )
+    u = project_snapshot.get("usage_summary", {})
+    return {
+        "status": str(task_info["status"]),
+        "ai_execution_status": str(task_info["status"]),
+        "lifecycle_phase": str(project_snapshot.get("lifecycle_phase", "unknown")),
+        "editorial_status": ed_stage,
+        "verification_status": ver_status,
+        "human_decision_required": "yes" if human_req else "no",
+        "usage_requests": int(u.get("requests_count") or 0),
+        "usage_tokens": u.get("measured_or_reported_total_tokens"),
+    }
+
+
 def build_export_payload(
     *,
     binding: Mapping[str, Any],
@@ -215,36 +351,29 @@ def build_export_payload(
     is_public_destination: bool,
     public_approved_fields: list[str],
 ) -> dict[str, Any]:
-    """Construct a strictly permission-gated GitHub issue title & body payload (B5).
+    """Construct a strictly permission-gated, delimited managed metadata block (B5).
 
     Never exports prompts, manuscript contents, detailed reviews, private research
     results, credentials, or local filesystem paths.
     """
     alias = str(binding["alias"])
-    rank = EXPORT_LEVEL_RANK[export_level]
-    approved_pub = set(public_approved_fields)
 
-    def _field_ok(field_name: str, min_level: str) -> bool:
-        if rank < EXPORT_LEVEL_RANK[min_level]:
-            return False
-        if is_public_destination and min_level != "opaque_aliases":
-            return field_name in approved_pub
-        return True
+    def _ok(field_name: str, min_level: str) -> bool:
+        return _field_permitted(field_name, min_level, export_level, is_public_destination, public_approved_fields)
 
-    # Default privacy-preserving opaque title unless authorized_deliverables + authorize_title
-    if _field_ok("task_title", "authorized_deliverables") and binding.get("authorize_title"):
+    if _ok("task_title", "authorized_deliverables") and binding.get("authorize_title"):
         out_title = f"[{alias[:8]}] {redact_sensitive(str(task_info.get('title') or ''))[:140]}"
     else:
         out_title = f"Research task {alias}"
 
+    struct = _compute_structured_status_fields(task_info, project_snapshot)
     lines = [
-        dashboard_marker(alias),
-        "",
-        f"Local workflow status: {task_info['status']}",
+        managed_block_start(alias),
+        f"Local workflow status: {struct['status']}",
     ]
-    exported_fields: dict[str, Any] = {"status": task_info["status"]}
+    exported_fields: dict[str, Any] = {"status": struct["status"]}
 
-    if _field_ok("aggregate_progress", "aggregate_metrics"):
+    if _ok("aggregate_progress", "aggregate_metrics"):
         tc = project_snapshot.get("task_counts", {})
         lines.append(
             f"Aggregate progress counts: total={tc.get('total', 0)}, ai_reviewed={tc.get('ai_reviewed', 0)}, "
@@ -257,87 +386,250 @@ def build_export_payload(
             "human_approved": tc.get("human_approved", 0),
         }
 
-    if _field_ok("usage_metrics", "aggregate_metrics"):
-        u = project_snapshot.get("usage_summary", {})
-        tok = u.get("measured_or_reported_total_tokens")
+    if _ok("usage_metrics", "aggregate_metrics"):
+        tok = struct["usage_tokens"]
         tok_str = str(tok) if tok is not None else "unavailable"
-        lines.append(f"Aggregate usage: requests={u.get('requests_count', 0)}, measured_tokens={tok_str}")
+        lines.append(f"Aggregate usage: requests={struct['usage_requests']}, measured_tokens={tok_str}")
         exported_fields["usage_metrics"] = {
-            "requests_count": u.get("requests_count", 0),
+            "requests_count": struct["usage_requests"],
             "measured_tokens": tok,
         }
 
-    if _field_ok("project_metadata", "project_metadata"):
-        phase = project_snapshot.get("lifecycle_phase", "unknown")
-        ed = project_snapshot.get("editorial", {})
-        ed_stage = (
-            "in_progress"
-            if ed.get("in_progress")
-            else ("awaiting_verification" if ed.get("awaiting_verification") else ("ready" if ed.get("ready_for_editorial") else "none"))
-        )
-        revs = task_info.get("review_decisions") or []
-        ver_status = (
-            "human_approved"
-            if task_info["status"] == "approved"
-            else ("ai_reviewed_pass" if (revs and all(d == "pass" for d in revs)) else "unverified")
-        )
-        human_req = any(
-            d.get("task_id") == task_info.get("task_id")
-            for d in project_snapshot.get("researcher_decisions_required", [])
-        )
-        lines.append(f"Research lifecycle phase: {phase}")
-        lines.append(f"Editorial workflow status: {ed_stage}")
-        lines.append(f"Verification status: {ver_status}")
-        lines.append(f"Human decision required: {'yes' if human_req else 'no'}")
+    if _ok("project_metadata", "project_metadata"):
+        lines.append(f"Research lifecycle phase: {struct['lifecycle_phase']}")
+        lines.append(f"Editorial workflow status: {struct['editorial_status']}")
+        lines.append(f"Verification status: {struct['verification_status']}")
+        lines.append(f"Human decision required: {struct['human_decision_required']}")
         if project_snapshot.get("target_journal"):
             lines.append(f"Target journal: {redact_sensitive(str(project_snapshot['target_journal']))}")
         lines.append(f"Submission status: {project_snapshot.get('submission_status', 'not_submitted')}")
         exported_fields["project_metadata"] = {
-            "lifecycle_phase": phase,
-            "editorial_status": ed_stage,
-            "verification_status": ver_status,
-            "human_decision_required": human_req,
+            "lifecycle_phase": struct["lifecycle_phase"],
+            "editorial_status": struct["editorial_status"],
+            "verification_status": struct["verification_status"],
+            "human_decision_required": struct["human_decision_required"] == "yes",
             "submission_status": project_snapshot.get("submission_status", "not_submitted"),
         }
 
-    if _field_ok("deliverable_links", "authorized_deliverables") and binding.get("deliverable_urls"):
+    if _ok("deliverable_links", "authorized_deliverables") and binding.get("deliverable_urls"):
         lines.append("Approved deliverable links:")
         for url in binding["deliverable_urls"]:
             lines.append(f"- {url}")
         exported_fields["deliverable_links"] = list(binding["deliverable_urls"])
 
-    lines.append("")
     lines.append("Managed metadata only. Prompts, manuscripts, reviews, and private research records remain local.")
-    body_text = "\n".join(lines)
+    lines.append(managed_block_end(alias))
+    managed_block = "\n".join(lines)
     return {
         "title": out_title,
-        "body": body_text,
-        "payload_hash": digest({"title": out_title, "body": body_text}),
+        "body": managed_block,
+        "managed_block": managed_block,
+        "structured": struct,
+        "payload_hash": digest({"title": out_title, "managed_block": managed_block}),
         "exported_fields": exported_fields,
     }
 
 
-def _extract_remote_priority_due(issue: Mapping[str, Any]) -> tuple[int | None, str | None]:
-    """Parse structured priority/due hints from GitHub issue labels/fields safely."""
+def _extract_remote_priority_due(
+    issue: Mapping[str, Any],
+    *,
+    project_item: Mapping[str, Any] | None = None,
+    project_cfg: Mapping[str, Any] | None = None,
+) -> tuple[int | None, str | None]:
+    """Read GitHub-owned priority and due date from ProjectV2 custom fields first, then issue labels."""
     prio: int | None = None
     due: str | None = None
-    if isinstance(issue.get("priority"), int) and 0 <= issue["priority"] <= 100:
-        prio = int(issue["priority"])
-    else:
-        for lb in issue.get("labels") or []:
-            name = str(lb.get("name") if isinstance(lb, Mapping) else lb).strip().casefold()
-            m = re.fullmatch(r"priority[:=-](\d{1,3})", name)
-            if m:
-                val = int(m.group(1))
-                if 0 <= val <= 100:
-                    prio = val
-    raw_due = issue.get("due")
-    if isinstance(raw_due, str) and raw_due.strip():
-        try:
-            due = timestamp(raw_due.strip())
-        except ResearchError:
-            due = None
+
+    # 1. ProjectV2 custom fields take precedence when present.
+    if project_item and project_cfg:
+        fvals = project_item.get("fields") or {}
+        fmap = project_cfg.get("fields") or {}
+        if "priority" in fmap:
+            p_raw = fvals.get(fmap["priority"]["name"])
+            if isinstance(p_raw, (int, float)) and not isinstance(p_raw, bool) and 0 <= int(p_raw) <= 100:
+                prio = int(p_raw)
+            elif isinstance(p_raw, Mapping) and p_raw.get("name"):
+                nm = str(p_raw["name"]).strip().casefold()
+                if nm in _PRIORITY_LABEL_MAP:
+                    prio = _PRIORITY_LABEL_MAP[nm]
+                elif nm.isdigit() and 0 <= int(nm) <= 100:
+                    prio = int(nm)
+            elif isinstance(p_raw, str) and p_raw.strip():
+                nm = p_raw.strip().casefold()
+                if nm in _PRIORITY_LABEL_MAP:
+                    prio = _PRIORITY_LABEL_MAP[nm]
+                elif nm.isdigit() and 0 <= int(nm) <= 100:
+                    prio = int(nm)
+        if "due" in fmap:
+            d_raw = fvals.get(fmap["due"]["name"])
+            if isinstance(d_raw, str) and d_raw.strip():
+                val = d_raw.strip()
+                if re.fullmatch(r"\d{4}-\d{2}-\d{2}", val):
+                    val = f"{val}T00:00:00+00:00"
+                try:
+                    due = timestamp(val)
+                except ResearchError:
+                    due = None
+
+    # 2. Fallback to issue attributes / labels.
+    if prio is None:
+        if isinstance(issue.get("priority"), int) and 0 <= issue["priority"] <= 100:
+            prio = int(issue["priority"])
+        else:
+            for lb in issue.get("labels") or []:
+                name = str(lb.get("name") if isinstance(lb, Mapping) else lb).strip().casefold()
+                m = re.fullmatch(r"priority[:=-](\d{1,3})", name)
+                if m:
+                    val = int(m.group(1))
+                    if 0 <= val <= 100:
+                        prio = val
+    if due is None:
+        raw_due = issue.get("due")
+        if isinstance(raw_due, str) and raw_due.strip():
+            try:
+                due = timestamp(raw_due.strip())
+            except ResearchError:
+                due = None
     return prio, due
+
+
+def _plan_project_v2_field_updates(
+    *,
+    project_cfg: Mapping[str, Any],
+    project_schema: Mapping[str, Any],
+    project_item: Mapping[str, Any] | None,
+    structured: Mapping[str, Any],
+    ownership: Mapping[str, str],
+    export_level: str,
+    is_public: bool,
+    public_approved_fields: list[str],
+    pid: str,
+    tid: str,
+    alias: str,
+    issue_number: int | None,
+    issue_node_id: str | None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Plan Orchestrator-owned ProjectV2 custom field updates and detect human-gate violations."""
+    actions: list[dict[str, Any]] = []
+    conflicts: list[dict[str, Any]] = []
+    schema_fields = project_schema.get("fields") or {}
+    current_vals = (project_item.get("fields") or {}) if project_item else {}
+
+    # 1. Status single-select field (human-gate violation check runs unconditionally!)
+    status_field_name = project_cfg.get("status_field")
+    status_options = project_cfg.get("status_options") or {}
+    if status_field_name and status_field_name in schema_fields:
+        sf = schema_fields[status_field_name]
+        cur_sel = current_vals.get(status_field_name)
+        cur_opt_name = cur_sel.get("name") if isinstance(cur_sel, Mapping) else None
+        approved_opt_name = status_options.get("approved")
+        if approved_opt_name and cur_opt_name == approved_opt_name and structured["status"] != "approved":
+            conflicts.append(
+                {
+                    "kind": "human_gate_violation",
+                    "project_id": pid,
+                    "task_id": tid,
+                    "issue_number": issue_number,
+                    "detail": f"ProjectV2 Status is '{approved_opt_name}', but local task is not human-approved. Board status cannot bypass scientific approval.",
+                }
+            )
+        if ownership.get("status") == "orchestrator":
+            desired_opt_name = status_options.get(structured["status"])
+            if desired_opt_name and desired_opt_name in sf.get("options", {}):
+                desired_opt_id = sf["options"][desired_opt_name]
+                cur_opt_id = cur_sel.get("optionId") if isinstance(cur_sel, Mapping) else None
+                if cur_opt_id != desired_opt_id:
+                    actions.append(
+                        {
+                            "action": "update_project_field",
+                            "project_id": pid,
+                            "task_id": tid,
+                            "alias": alias,
+                            "issue_number": issue_number,
+                            "issue_node_id": issue_node_id,
+                            "project_item_id": project_item["id"] if project_item else None,
+                            "field_key": "status",
+                            "field_name": status_field_name,
+                            "field_id": sf["id"],
+                            "value": {"singleSelectOptionId": desired_opt_id},
+                            "display_value": desired_opt_name,
+                        }
+                    )
+
+    # 2. Custom fields gated by ownership + export_level
+    logical_specs = (
+        ("lifecycle_phase", "lifecycle_phase", "project_metadata", "project_metadata"),
+        ("editorial_status", "editorial_status", "project_metadata", "project_metadata"),
+        ("verification_status", "verification_status", "project_metadata", "project_metadata"),
+        ("ai_execution_status", "ai_execution_status", "project_metadata", "project_metadata"),
+        ("human_decision_required", "human_decision_required", "project_metadata", "project_metadata"),
+        ("usage_requests", "usage_metrics", "usage_metrics", "aggregate_metrics"),
+        ("usage_tokens", "usage_metrics", "usage_metrics", "aggregate_metrics"),
+    )
+    mapped_fields = project_cfg.get("fields") or {}
+    for logical_key, owner_key, pub_field, min_lvl in logical_specs:
+        if logical_key not in mapped_fields:
+            continue
+        if ownership.get(owner_key) != "orchestrator":
+            continue
+        if not _field_permitted(pub_field, min_lvl, export_level, is_public, public_approved_fields):
+            continue
+        fname = mapped_fields[logical_key]["name"]
+        if fname not in schema_fields:
+            continue
+        sf = schema_fields[fname]
+        dtype = sf.get("dataType") or ""
+        desired = structured.get(logical_key)
+        if desired is None:
+            continue  # Never fabricate 0 for unavailable telemetry!
+
+        cur_v = current_vals.get(fname)
+        value_input: dict[str, Any] | None = None
+        changed = False
+        if dtype == "NUMBER" or mapped_fields[logical_key]["type"] == "number":
+            try:
+                num_val = float(desired)
+                cur_num = float(cur_v) if cur_v is not None else None
+            except (TypeError, ValueError) as exc:
+                raise ResearchError(f"Non-numeric value for ProjectV2 number field '{fname}'") from exc
+            if cur_num is None or cur_num != num_val:
+                value_input = {"number": num_val}
+                changed = True
+        elif dtype == "SINGLE_SELECT" or mapped_fields[logical_key]["type"] == "single_select":
+            opt_id = sf.get("options", {}).get(str(desired))
+            cur_oid = cur_v.get("optionId") if isinstance(cur_v, Mapping) else None
+            if opt_id and cur_oid != opt_id:
+                value_input = {"singleSelectOptionId": opt_id}
+                changed = True
+        elif dtype == "DATE" or mapped_fields[logical_key]["type"] == "date":
+            date_str = str(desired)[:10]
+            if str(cur_v or "")[:10] != date_str:
+                value_input = {"date": date_str}
+                changed = True
+        else:
+            txt_val = redact_sensitive(str(desired))[:200]
+            if str(cur_v or "") != txt_val:
+                value_input = {"text": txt_val}
+                changed = True
+
+        if changed and value_input is not None:
+            actions.append(
+                {
+                    "action": "update_project_field",
+                    "project_id": pid,
+                    "task_id": tid,
+                    "alias": alias,
+                    "issue_number": issue_number,
+                    "issue_node_id": issue_node_id,
+                    "project_item_id": project_item["id"] if project_item else None,
+                    "field_key": logical_key,
+                    "field_name": fname,
+                    "field_id": sf["id"],
+                    "value": value_input,
+                    "display_value": desired,
+                }
+            )
+    return actions, conflicts
 
 
 def plan_dashboard_sync(
@@ -346,7 +638,7 @@ def plan_dashboard_sync(
     *,
     client: Any = None,
 ) -> dict[str, Any]:
-    """Compute a previewable, conflict-checked dashboard synchronization plan with SHA-256 digest."""
+    """Compute a previewable, conflict-checked Issues + Projects V2 sync plan with SHA-256 digest."""
     cfg = validate_dashboard_config(config_data)
     gh = client if client is not None else GitHub()
     repo = cfg["repository"]
@@ -359,6 +651,37 @@ def plan_dashboard_sync(
     if is_public and cfg["export_level"] != "opaque_aliases" and not cfg["public_approved_fields"]:
         raise ResearchError("Public repository requires opaque_aliases or explicit public_approved_fields")
 
+    # Inspect GitHub Projects V2 board when configured!
+    project_cfg = cfg.get("project")
+    project_schema: dict[str, Any] | None = None
+    project_items_by_issue_nid: dict[str, dict[str, Any]] = {}
+    project_items_by_repo_num: dict[tuple[str, int], dict[str, Any]] = {}
+    if project_cfg is not None:
+        project_schema = gh.project_schema(project_cfg["id"], cfg["allow_public"])
+        need(isinstance(project_schema, dict) and type(project_schema.get("public")) is bool, "Cannot verify ProjectV2 visibility")
+        if project_schema["public"] and not cfg["allow_public"]:
+            raise ResearchError("Public ProjectV2 board requires allow_public=true in dashboard configuration")
+        if project_schema["public"]:
+            is_public = True
+            if cfg["export_level"] != "opaque_aliases" and not cfg["public_approved_fields"]:
+                raise ResearchError("Public ProjectV2 board requires opaque_aliases or explicit public_approved_fields")
+        for pitem in gh.project_items_full(project_cfg["id"]):
+            if pitem.get("issue_node_id"):
+                project_items_by_issue_nid[str(pitem["issue_node_id"])] = pitem
+            if pitem.get("issue_number") is not None and pitem.get("issue_repo"):
+                project_items_by_repo_num[(str(pitem["issue_repo"]).casefold(), int(pitem["issue_number"]))] = pitem
+
+    def _find_project_item(issue_obj: Mapping[str, Any] | None) -> dict[str, Any] | None:
+        if issue_obj is None or project_cfg is None:
+            return None
+        nid = issue_obj.get("node_id")
+        if nid:
+            return project_items_by_issue_nid.get(str(nid))
+        num = issue_obj.get("number")
+        if num is not None:
+            return project_items_by_repo_num.get((repo.casefold(), int(num)))
+        return None
+
     remote_issues = gh.issues(repo)
     links = list_dashboard_item_links(store, repo)
     links_by_key = {(lk["project_id"], lk["local_task_id"]): lk for lk in links}
@@ -369,7 +692,7 @@ def plan_dashboard_sync(
     duplicate_aliases: set[str] = set()
     for r in remote_issues:
         body_txt = r.get("body") or ""
-        m = re.search(r"<!-- aro-dashboard:([0-9a-f]{32}) -->", body_txt)
+        m = _ANY_MARKER_RE.search(body_txt)
         if m:
             al = m.group(1)
             if al in by_alias:
@@ -379,6 +702,7 @@ def plan_dashboard_sync(
 
     project_cache: dict[str, dict[str, Any]] = {}
     outbound_actions: list[dict[str, Any]] = []
+    project_actions: list[dict[str, Any]] = []
     inbound_updates: list[dict[str, Any]] = []
     inbound_imports: list[dict[str, Any]] = []
     conflicts: list[dict[str, Any]] = []
@@ -387,8 +711,9 @@ def plan_dashboard_sync(
 
     ownership = cfg["field_ownership"]
     scope = cfg["research_scope"]
+    cat_field = project_cfg.get("category_field") if project_cfg else None
 
-    # 1. Process explicitly bound local tasks (outbound + GitHub-owned field inbound updates)
+    # 1. Process explicitly bound local tasks
     for binding in cfg["task_bindings"]:
         pid = binding["project_id"]
         tid = binding["task_id"]
@@ -421,8 +746,8 @@ def plan_dashboard_sync(
             )
             continue
 
-        # Resolve remote issue and detect deleted / identity-mismatch anomalies
         remote = None
+        is_preexisting_user_issue = binding.get("issue_number") is not None
         if link and link.get("issue_number") is not None:
             remote = by_number.get(link["issue_number"])
             if remote is None:
@@ -448,6 +773,7 @@ def plan_dashboard_sync(
                 )
                 continue
         elif binding.get("issue_number") is not None:
+            is_preexisting_user_issue = True
             remote = by_number.get(binding["issue_number"])
             if remote is None:
                 anomalies.append(
@@ -462,7 +788,9 @@ def plan_dashboard_sync(
         elif alias in by_alias:
             remote = by_alias[alias]
 
-        # Enforce cross-task issue_number collision & non-research coexistence on existing remote issues!
+        # Resolve existing ProjectV2 board membership strictly by globally unique node_id (or same-repo number fallback)
+        pitem = _find_project_item(remote)
+
         if remote is not None:
             owner_link = links_by_number.get(remote.get("number"))
             if owner_link is not None and (owner_link["project_id"], owner_link["local_task_id"]) != (pid, tid):
@@ -476,7 +804,8 @@ def plan_dashboard_sync(
                     }
                 )
                 continue
-            in_scope, scope_reason = is_research_scoped_issue(remote, scope)
+            pcat = _extract_project_category(pitem, cat_field)
+            in_scope, scope_reason = is_research_scoped_issue(remote, scope, project_category=pcat)
             if not in_scope:
                 anomalies.append(
                     {
@@ -485,6 +814,18 @@ def plan_dashboard_sync(
                         "task_id": tid,
                         "issue_number": remote.get("number"),
                         "detail": f"Refusing to modify non-research issue ({scope_reason}).",
+                    }
+                )
+                continue
+            if pitem is not None and pitem.get("archived"):
+                anomalies.append(
+                    {
+                        "kind": "archived_project_item",
+                        "project_id": pid,
+                        "task_id": tid,
+                        "issue_number": remote.get("number"),
+                        "project_item_id": pitem["id"],
+                        "detail": "ProjectV2 board item is archived; refusing to unarchive or duplicate.",
                     }
                 )
                 continue
@@ -506,14 +847,41 @@ def plan_dashboard_sync(
                     "task_id": tid,
                     "alias": alias,
                     "title": payload["title"],
-                    "body": payload["body"],
+                    "body": payload["managed_block"],
                     "payload_hash": payload["payload_hash"],
                     "labels": list(scope["required_labels"][:1]) if scope["required_labels"] else [],
                 }
             )
+            if project_cfg is not None and project_schema is not None:
+                project_actions.append(
+                    {
+                        "action": "add_project_item",
+                        "project_id": pid,
+                        "task_id": tid,
+                        "alias": alias,
+                        "issue_number": None,
+                        "issue_node_id": None,
+                    }
+                )
+                p_field_acts, _ = _plan_project_v2_field_updates(
+                    project_cfg=project_cfg,
+                    project_schema=project_schema,
+                    project_item=None,
+                    structured=payload["structured"],
+                    ownership=ownership,
+                    export_level=cfg["export_level"],
+                    is_public=is_public,
+                    public_approved_fields=cfg["public_approved_fields"],
+                    pid=pid,
+                    tid=tid,
+                    alias=alias,
+                    issue_number=None,
+                    issue_node_id=None,
+                )
+                project_actions.extend(p_field_acts)
             continue
 
-        # Check human-gate protection: never let remote 'closed' state silently approve or revert local human approval!
+        # Human-gate protection on remote issue closed state
         remote_state = str(remote.get("state") or "open").casefold()
         if remote_state == "closed" and t_info["status"] != "approved":
             conflicts.append(
@@ -542,25 +910,67 @@ def plan_dashboard_sync(
             )
             continue
 
-        # Outbound update if title/body differs
-        if remote.get("title") != payload["title"] or (remote.get("body") or "") != payload["body"]:
-            outbound_actions.append(
-                {
-                    "action": "update_issue",
-                    "project_id": pid,
-                    "task_id": tid,
-                    "alias": alias,
-                    "issue_number": remote["number"],
-                    "issue_node_id": remote.get("node_id"),
-                    "expected_remote_updated_at": rem_updated,
-                    "title": payload["title"],
-                    "body": payload["body"],
-                    "payload_hash": payload["payload_hash"],
-                }
-            )
+        # Non-destructive issue body splicing & existing title preservation (Requirement #2)
+        if not binding.get("project_fields_only"):
+            cur_title = str(remote.get("title") or "")
+            cur_body = remote.get("body") or ""
+            # Preserve pre-existing human-written titles unless explicitly opted in.
+            is_orch_created_title = cur_title == f"Research task {alias}" or cur_title.startswith(f"[{alias[:8]}] ")
+            preserve_title = (is_preexisting_user_issue or not is_orch_created_title) and not binding.get("manage_issue_title")
+            target_title = cur_title if preserve_title else payload["title"]
+            target_body = splice_managed_block(cur_body, alias, payload["managed_block"])
 
-        # Inbound GitHub-owned field updates (priority, due) — idempotent & never overwrites human decisions!
-        rem_prio, rem_due = _extract_remote_priority_due(remote)
+            if cur_title != target_title or cur_body != target_body:
+                outbound_actions.append(
+                    {
+                        "action": "update_issue",
+                        "project_id": pid,
+                        "task_id": tid,
+                        "alias": alias,
+                        "issue_number": remote["number"],
+                        "issue_node_id": remote.get("node_id"),
+                        "project_item_id": pitem["id"] if pitem else None,
+                        "expected_remote_updated_at": rem_updated,
+                        "title": target_title,
+                        "update_title": cur_title != target_title,
+                        "body": target_body,
+                        "payload_hash": payload["payload_hash"],
+                    }
+                )
+
+        # Plan ProjectV2 membership & custom field updates (preserving existing memberships!)
+        if project_cfg is not None and project_schema is not None:
+            if pitem is None:
+                project_actions.append(
+                    {
+                        "action": "add_project_item",
+                        "project_id": pid,
+                        "task_id": tid,
+                        "alias": alias,
+                        "issue_number": remote["number"],
+                        "issue_node_id": remote.get("node_id"),
+                    }
+                )
+            p_field_acts, p_conflicts = _plan_project_v2_field_updates(
+                project_cfg=project_cfg,
+                project_schema=project_schema,
+                project_item=pitem,
+                structured=payload["structured"],
+                ownership=ownership,
+                export_level=cfg["export_level"],
+                is_public=is_public,
+                public_approved_fields=cfg["public_approved_fields"],
+                pid=pid,
+                tid=tid,
+                alias=alias,
+                issue_number=remote["number"],
+                issue_node_id=remote.get("node_id"),
+            )
+            project_actions.extend(p_field_acts)
+            conflicts.extend(p_conflicts)
+
+        # Inbound GitHub-owned field updates (priority, due) from ProjectV2 fields or issue labels
+        rem_prio, rem_due = _extract_remote_priority_due(remote, project_item=pitem, project_cfg=project_cfg)
         with ws_store.transaction() as _ws_db:
             _has_rt = runtime_tables_present(_ws_db)
         local_prio = int(get_task_settings_map(ws_store).get(tid, {}).get("priority", 50)) if _has_rt else 50
@@ -578,6 +988,7 @@ def plan_dashboard_sync(
                     "alias": alias,
                     "issue_number": remote["number"],
                     "issue_node_id": remote.get("node_id"),
+                    "project_item_id": pitem["id"] if pitem else None,
                     "remote_updated_at": rem_updated,
                     "payload_hash": payload["payload_hash"],
                     "fields": field_updates,
@@ -594,20 +1005,23 @@ def plan_dashboard_sync(
             continue
         if any(a.get("issue_number") == num for a in outbound_actions):
             continue
-        in_scope, reason = is_research_scoped_issue(r, scope)
+        pitem = _find_project_item(r)
+        pcat = _extract_project_category(pitem, cat_field)
+        in_scope, reason = is_research_scoped_issue(r, scope, project_category=pcat)
         if not in_scope:
             ignored_non_research.append({"issue_number": num, "reason": reason})
             continue
         if cfg["import_authorized"] and cfg["import_target_project"]:
             if str(r.get("state") or "open").casefold() != "open":
                 continue
-            rem_prio, rem_due = _extract_remote_priority_due(r)
+            rem_prio, rem_due = _extract_remote_priority_due(r, project_item=pitem, project_cfg=project_cfg)
             inbound_imports.append(
                 {
                     "action": "import_issue_as_draft",
                     "project_id": cfg["import_target_project"],
                     "issue_number": num,
                     "issue_node_id": r.get("node_id"),
+                    "project_item_id": pitem["id"] if pitem else None,
                     "proposed_task_id": f"GH-{num}",
                     "title": redact_sensitive(str(r.get("title") or f"GitHub Issue #{num}"))[:140],
                     "priority": rem_prio if rem_prio is not None else 50,
@@ -619,9 +1033,11 @@ def plan_dashboard_sync(
 
     plan_core = {
         "repository": repo,
+        "project_id": project_cfg["id"] if project_cfg else None,
         "export_level": cfg["export_level"],
         "is_public": is_public,
         "outbound_actions": outbound_actions,
+        "project_actions": project_actions,
         "inbound_updates": inbound_updates,
         "inbound_imports": inbound_imports,
         "conflicts": conflicts,
@@ -648,6 +1064,7 @@ def plan_dashboard_sync(
         digest=plan_digest,
         summary={
             "outbound": len(outbound_actions),
+            "project_actions": len(project_actions),
             "inbound_updates": len(inbound_updates),
             "inbound_imports": len(inbound_imports),
             "conflicts": len(conflicts),
@@ -666,7 +1083,7 @@ def apply_dashboard_sync(
     auto_safe: bool = False,
     client: Any = None,
 ) -> dict[str, Any]:
-    """Execute a verified dashboard synchronization plan under exclusive workspace lock."""
+    """Execute a verified Issues + Projects V2 sync plan under exclusive workspace lock."""
     cfg = validate_dashboard_config(config_data)
     gh = client if client is not None else GitHub()
 
@@ -696,11 +1113,18 @@ def apply_dashboard_sync(
                 )
 
         repo = cfg["repository"]
+        project_cfg = cfg.get("project")
         created_issues: list[dict[str, Any]] = []
         updated_issues: list[dict[str, Any]] = []
+        added_project_items: list[dict[str, Any]] = []
+        updated_project_fields: list[dict[str, Any]] = []
         applied_inbound_updates: list[dict[str, Any]] = []
         imported_tasks: list[dict[str, Any]] = []
         touched_projects: set[str] = set()
+
+        # Track newly created issue_node_ids & project_item_ids by (project_id, task_id)
+        resolved_issue_by_task: dict[tuple[str, str], tuple[int, str]] = {}
+        resolved_pitem_by_task: dict[tuple[str, str], str] = {}
 
         # 1. Execute outbound GitHub issue creates/updates
         for act in fresh_plan["outbound_actions"]:
@@ -714,6 +1138,7 @@ def apply_dashboard_sync(
                 res = gh.request("POST", f"/repos/{repo}/issues", body_payload)
                 num = int(res["number"])
                 nid = str(res["node_id"])
+                resolved_issue_by_task[(pid, tid)] = (num, nid)
                 upsert_dashboard_item_link(
                     store,
                     repository=repo,
@@ -730,7 +1155,14 @@ def apply_dashboard_sync(
                 created_issues.append({"project_id": pid, "task_id": tid, "issue_number": num})
             elif act["action"] == "update_issue":
                 num = int(act["issue_number"])
-                res = gh.request("PATCH", f"/repos/{repo}/issues/{num}", {"title": act["title"], "body": act["body"]})
+                patch_body: dict[str, Any] = {"body": act["body"]}
+                if act.get("update_title", True):
+                    patch_body["title"] = act["title"]
+                res = gh.request("PATCH", f"/repos/{repo}/issues/{num}", patch_body)
+                nid = str(res.get("node_id") or act.get("issue_node_id") or "")
+                resolved_issue_by_task[(pid, tid)] = (num, nid)
+                if act.get("project_item_id"):
+                    resolved_pitem_by_task[(pid, tid)] = str(act["project_item_id"])
                 upsert_dashboard_item_link(
                     store,
                     repository=repo,
@@ -738,7 +1170,8 @@ def apply_dashboard_sync(
                     local_task_id=tid,
                     alias=act["alias"],
                     issue_number=num,
-                    issue_node_id=str(res.get("node_id") or act.get("issue_node_id") or ""),
+                    issue_node_id=nid,
+                    project_item_id=act.get("project_item_id"),
                     origin="local",
                     last_synced_hash=act["payload_hash"],
                     remote_updated_at=res.get("updated_at"),
@@ -746,7 +1179,60 @@ def apply_dashboard_sync(
                 )
                 updated_issues.append({"project_id": pid, "task_id": tid, "issue_number": num})
 
-        # 2. Apply GitHub-owned local metadata updates (priority, due only)
+        # 2. Execute GitHub Projects V2 board membership additions & custom field updates
+        if project_cfg is not None:
+            pv2_id = project_cfg["id"]
+            for pact in fresh_plan["project_actions"]:
+                pid = pact["project_id"]
+                tid = pact["task_id"]
+                touched_projects.add(pid)
+                if pact["action"] == "add_project_item":
+                    issue_nid = pact.get("issue_node_id") or (resolved_issue_by_task.get((pid, tid)) or (None, None))[1]
+                    issue_num = pact.get("issue_number") or (resolved_issue_by_task.get((pid, tid)) or (None, None))[0]
+                    need(bool(issue_nid), f"Cannot add {pid}/{tid} to ProjectV2 without issue_node_id")
+                    item_id = gh.add_item(pv2_id, issue_nid)
+                    resolved_pitem_by_task[(pid, tid)] = str(item_id)
+                    upsert_dashboard_item_link(
+                        store,
+                        repository=repo,
+                        project_id=pid,
+                        local_task_id=tid,
+                        alias=pact["alias"],
+                        issue_number=int(issue_num) if issue_num is not None else None,
+                        issue_node_id=str(issue_nid),
+                        project_item_id=str(item_id),
+                        origin="local",
+                        local_updated_at=now(),
+                    )
+                    added_project_items.append({"project_id": pid, "task_id": tid, "project_item_id": str(item_id)})
+                elif pact["action"] == "update_project_field":
+                    item_id = pact.get("project_item_id") or resolved_pitem_by_task.get((pid, tid))
+                    need(bool(item_id), f"Cannot update ProjectV2 field '{pact['field_name']}' without project_item_id")
+                    gh.set_project_field_value(pv2_id, str(item_id), pact["field_id"], pact["value"])
+                    if pact.get("issue_number") is not None and pact.get("alias"):
+                        upsert_dashboard_item_link(
+                            store,
+                            repository=repo,
+                            project_id=pid,
+                            local_task_id=tid,
+                            alias=str(pact["alias"]),
+                            issue_number=int(pact["issue_number"]),
+                            issue_node_id=pact.get("issue_node_id"),
+                            project_item_id=str(item_id),
+                            origin="local",
+                            local_updated_at=now(),
+                        )
+                    updated_project_fields.append(
+                        {
+                            "project_id": pid,
+                            "task_id": tid,
+                            "project_item_id": str(item_id),
+                            "field_name": pact["field_name"],
+                            "value": pact["display_value"],
+                        }
+                    )
+
+        # 3. Apply GitHub-owned local metadata updates (priority, due only)
         for upd in fresh_plan["inbound_updates"]:
             pid = upd["project_id"]
             tid = upd["task_id"]
@@ -768,6 +1254,7 @@ def apply_dashboard_sync(
                     alias=str(upd["alias"]),
                     issue_number=int(upd["issue_number"]),
                     issue_node_id=upd.get("issue_node_id"),
+                    project_item_id=upd.get("project_item_id") or resolved_pitem_by_task.get((pid, tid)),
                     origin="local",
                     last_synced_hash=str(upd.get("payload_hash") or ""),
                     remote_updated_at=upd.get("remote_updated_at"),
@@ -775,7 +1262,7 @@ def apply_dashboard_sync(
                 )
             applied_inbound_updates.append({"project_id": pid, "task_id": tid, "fields": fields})
 
-        # 3. Apply explicitly authorized research issue imports as untrusted draft tasks
+        # 4. Apply explicitly authorized research issue imports as untrusted draft tasks
         for imp in fresh_plan["inbound_imports"]:
             pid = imp["project_id"]
             touched_projects.add(pid)
@@ -802,6 +1289,7 @@ def apply_dashboard_sync(
                     alias=alias,
                     issue_number=int(imp["issue_number"]),
                     issue_node_id=imp.get("issue_node_id"),
+                    project_item_id=imp.get("project_item_id"),
                     origin="github_imported",
                     last_synced_hash="",
                     remote_updated_at=imp.get("remote_updated_at"),
@@ -814,9 +1302,12 @@ def apply_dashboard_sync(
 
         result = {
             "repository": repo,
+            "project_id": project_cfg["id"] if project_cfg else None,
             "approval_digest": fresh_plan["approval_digest"],
             "created_issues": created_issues,
             "updated_issues": updated_issues,
+            "added_project_items": added_project_items,
+            "updated_project_fields": updated_project_fields,
             "applied_inbound_updates": applied_inbound_updates,
             "imported_tasks": imported_tasks,
             "ignored_non_research_count": fresh_plan["ignored_non_research_count"],

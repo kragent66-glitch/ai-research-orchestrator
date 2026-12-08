@@ -6,6 +6,7 @@
   "allow_public": false,
   "export_level": "opaque_aliases",
   "sync_mode": "manual",
+  "project_fields_only": false,
   "field_ownership": {
     "priority": "github",
     "due": "github",
